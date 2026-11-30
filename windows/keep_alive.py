@@ -37,8 +37,9 @@ import time
 import tkinter as tk
 import traceback
 from ctypes import wintypes
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 
 import numpy as np
@@ -426,6 +427,121 @@ def stop_crash_trace():
         # The next start would report this run as a crash - say why here.
         log(f"Could not empty {CRASH_TRACE.name}: {error}")
     _trace_file = None
+
+
+# Windows writes its own record of every crash ("Application Error", 1000),
+# also of the ones faulthandler never got to write down. Read at the next
+# start and copied into the log, once.
+CRASH_RECORD_DAYS = 14
+CRASH_RECORDS_SHOWN = 10
+_SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_SID = re.compile(r"^S-1-[0-9-]+$")
+_EVENT_NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+
+
+def _run_quietly(args):
+    """(exit code, stdout, stderr) of a command, without a console flashing up.
+    A list, never a shell line: nothing in it is ever parsed as a command."""
+    done = subprocess.run(args, capture_output=True, timeout=20,
+                          creationflags=0x08000000)    # CREATE_NO_WINDOW
+    return done.returncode, done.stdout, done.stderr
+
+
+def _already_in_log(marker):
+    for path in (LOG_PATH, LOG_PATH.with_suffix(".log.1")):
+        try:
+            if path.exists() and marker in path.read_text(
+                    encoding="utf-8", errors="replace"):
+                return True
+        except OSError:
+            # Unreadable means "not known to be there": a record written twice
+            # is a smaller harm than one never written.
+            pass
+    return False
+
+
+def report_windows_crashes(exe=None, run=None):
+    """Copy the crash records Windows keeps of THIS program into the log.
+
+    Only records of this very file (another copy has a log of its own), of
+    this user and of the last CRASH_RECORD_DAYS days. Each one ends with
+    `[report <id>]` - or `[run <pid>-<start>]` when Windows gave it no id -
+    and a record whose mark is already in the log or in the rotated .log.1
+    is not written again. Nothing is stored for that.
+
+    Only the module's name goes into the log, not its path: that lives in
+    the user's profile more often than not.
+
+    The record format was measured on this machine (30.11.2026) on a crash
+    of a test build: named fields in EventData, the user's SID in System.
+    "Application Hang" (1002) is not read: no sample of it to measure.
+    """
+    exe = Path(exe or sys.executable)
+    run = run or _run_quietly
+    name = exe.name
+    if not _SAFE_NAME.match(name):
+        # The name goes into the query text; anything outside this set could
+        # change what the query means.
+        log(f"Crash records of Windows not read: the program name {name!r} "
+            "does not fit the query.")
+        return
+    try:
+        code, out, err = run(["whoami", "/user", "/fo", "csv", "/nh"])
+        sid = out.decode("ascii", "replace").strip().split(",")[-1].strip('"')
+        if code != 0 or not _SAFE_SID.match(sid):
+            raise OSError(f"whoami answered {code}: {out[:80]!r}")
+        query = ("*[System[Provider[@Name='Application Error'] and "
+                 f"(EventID=1000) and Security[@UserID='{sid}'] and "
+                 "TimeCreated[timediff(@SystemTime) <= "
+                 f"{CRASH_RECORD_DAYS * 86_400_000}]] and "
+                 f"EventData[Data[@Name='AppName']='{name}']]")
+        code, out, err = run(["wevtutil", "qe", "Application", "/q:" + query,
+                              "/f:xml", "/rd:true", "/c:200", "/uni:true"])
+        if code != 0:
+            # With /uni:true the error text is UTF-16 too, but without the
+            # byte order mark the output has (measured 30.11.2026).
+            raise OSError(f"wevtutil answered {code}: "
+                          f"{err.decode('utf-16-le', 'replace')[:120].strip()}")
+        text = out.decode("utf-16") if out else ""
+        events = ET.fromstring(f"<Events>{text}</Events>")
+    except Exception as error:
+        # Everything, on purpose: this runs at start-up, and a check that
+        # cannot be done must never stop the app. It is said, not swallowed.
+        log(f"Could not read the crash records of Windows: "
+            f"{type(error).__name__}: {error}")
+        return
+
+    new = []
+    for event in events:
+        data = {d.get("Name"): (d.text or "")
+                for d in event.iter(_EVENT_NS + "Data")}
+        if os.path.normcase(os.path.normpath(data.get("AppPath", ""))) != \
+                os.path.normcase(os.path.normpath(str(exe))):
+            continue
+        report = data.get("IntegratorReportId", "").strip()
+        marker = (f"[report {report}]" if report else
+                  f"[run {data.get('ProcessId', '?')}-"
+                  f"{data.get('ProcessCreationTime', '?')}]")
+        if _already_in_log(marker):
+            continue
+        created = event.find(f"{_EVENT_NS}System/{_EVENT_NS}TimeCreated")
+        stamp = created.get("SystemTime", "") if created is not None else ""
+        try:
+            when = (datetime.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S")
+                    .replace(tzinfo=timezone.utc).astimezone()
+                    .strftime("%d.%m.%Y %H:%M:%S"))
+        except ValueError:
+            when = stamp or "?"
+        module = Path(data.get("ModuleName", "") or "?").name
+        new.append(f"Windows recorded a crash of this program at {when}: "
+                   f"code {data.get('ExceptionCode', '?')} in {module} "
+                   f"{marker}")
+    # Oldest first, like the rest of the log (the query reads newest first).
+    new.reverse()
+    for line in new[:CRASH_RECORDS_SHOWN]:
+        log(line)
+    if len(new) > CRASH_RECORDS_SHOWN:
+        log(f"  ...and {len(new) - CRASH_RECORDS_SHOWN} more")
 
 
 # ---------------------------------------------------------------- audio
@@ -3350,6 +3466,10 @@ def main():
     log(f"Start. Every {CFG['interval_s']} s: {CFG['freq_hz']} Hz, "
         f"{CFG['amp_percent']} %, {CFG['duration_s']} s.")
     start_crash_trace()
+    if getattr(sys, "frozen", False):
+        # Run from the sources, the program Windows records is pythonw.exe
+        # of the .venv, shared with tools\tune.py - its crashes are not ours.
+        report_windows_crashes()
 
     root = tk.Tk()
     install_crash_hooks(root)

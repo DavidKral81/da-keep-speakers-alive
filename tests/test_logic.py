@@ -2149,6 +2149,121 @@ def test_a_hard_crash_is_reported_by_the_next_start():
         folder.rmdir()
 
 
+def test_windows_crash_records_reach_the_log():
+    """A crash Windows recorded is copied into the log by the next start.
+
+    The trace file covers a crash below Python only when faulthandler got to
+    write it. Windows writes its own record ("Application Error", 1000) for
+    every crash of the process; the next start reads it and copies it in -
+    once, whatever happened to the log since.
+    """
+    print("crash records of Windows reach the log")
+    needed = ("report_windows_crashes",)
+    if not all(hasattr(K, name) for name in needed):
+        check("the app reads the crash records of Windows", False,
+              f"missing: {[n for n in needed if not hasattr(K, n)]}")
+        return
+    exe = r"C:\Program Files\Da Keep Speakers Alive\DaKeepSpeakersAlive.exe"
+    sid = "S-1-5-21-1-2-3-1001"
+
+    def record(report, when="2026-11-30T21:24:12.4145590Z", path=exe,
+               module="_ctypes.pyd", code="c0000005"):
+        return (
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/"
+            "event'><System><Provider Name='Application Error'/><EventID>1000"
+            f"</EventID><TimeCreated SystemTime='{when}'/><Security UserID="
+            f"'{sid}'/></System><EventData>"
+            "<Data Name='AppName'>DaKeepSpeakersAlive.exe</Data>"
+            f"<Data Name='ModuleName'>{module}</Data>"
+            f"<Data Name='ExceptionCode'>{code}</Data>"
+            "<Data Name='ProcessId'>0x14cf4</Data>"
+            "<Data Name='ProcessCreationTime'>0x1dd8111224b5ff5</Data>"
+            f"<Data Name='AppPath'>{path}</Data>"
+            f"<Data Name='ModulePath'>C:\\Users\\Someone\\{module}</Data>"
+            f"<Data Name='IntegratorReportId'>{report}</Data>"
+            "</EventData></Event>")
+
+    asked = []
+
+    def windows(events, exit_code=0):
+        def run(args):
+            asked.append(args)
+            if args[0] == "whoami":
+                return 0, f'"pc\\someone","{sid}"\r\n'.encode(), b""
+            # /uni:true: the output is UTF-16 with a byte order mark, the
+            # error text UTF-16 without one - both as measured
+            return (exit_code, "".join(events).encode("utf-16"),
+                    "query refused".encode("utf-16-le"))
+        return run
+
+    def written():
+        return (K.LOG_PATH.read_text(encoding="utf-8")
+                if K.LOG_PATH.exists() else "")
+
+    previous = K.LOG_PATH.with_suffix(".log.1")
+    was_log = K.CFG.get("log", True)
+    was_previous = previous.read_bytes() if previous.exists() else None
+    try:
+        K.CFG["log"] = True
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        previous.unlink(missing_ok=True)
+        ours = record("84e43fa0-a9d5-4a98-bfcf-16d6ba4d494c")
+        someone_elses = record("11111111-2222-3333-4444-555555555555",
+                               path=r"C:\Temp\copy\DaKeepSpeakersAlive.exe")
+        K.report_windows_crashes(exe, run=windows([ours, someone_elses]))
+        text = written()
+        check("a crash of this program is copied into the log",
+              "[report 84e43fa0-a9d5-4a98-bfcf-16d6ba4d494c]" in text
+              and "_ctypes.pyd" in text and "c0000005" in text, text)
+        check("but not one of another copy of it",
+              "11111111" not in text, text)
+        check("with the module's name only, not where it lives",
+              "Users" not in text and ":\\" not in text, text)
+        query = next((a for a in asked if a[0] == "wevtutil"), [])
+        check("the query names this program, this user and 14 days",
+              any("DaKeepSpeakersAlive.exe" in a and sid in a
+                  and "1209600000" in a for a in query), query)
+
+        K.report_windows_crashes(exe, run=windows([ours]))
+        check("the same record is not copied twice",
+              written().count("84e43fa0") == 1, written())
+        K.LOG_PATH.rename(previous)
+        K.report_windows_crashes(exe, run=windows([ours]))
+        check("not even after the log has rotated",
+              "84e43fa0" not in written(), written())
+
+        no_id = record("")
+        K.report_windows_crashes(exe, run=windows([no_id]))
+        K.report_windows_crashes(exe, run=windows([no_id]))
+        check("a record without an id is marked by its process, once",
+              written().count("[run 0x14cf4-0x1dd8111224b5ff5]") == 1,
+              written())
+
+        many = [record(f"00000000-0000-0000-0000-{n:012d}") for n in range(13)]
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        previous.unlink(missing_ok=True)
+        K.report_windows_crashes(exe, run=windows(many))
+        text = written()
+        check("at most 10 records, then how many more",
+              text.count("[report ") == 10 and "...and 3 more" in text, text)
+
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        K.report_windows_crashes(exe, run=windows([], exit_code=5))
+        check("a query that fails is said in the log, with Windows' reason",
+              "Could not read the crash records of Windows" in written()
+              and "query refused" in written(), written())
+
+        asked.clear()
+        K.report_windows_crashes(r"C:\Apps\Da Keep'.exe", run=windows([ours]))
+        check("a program name that does not fit the query is never put in it",
+              not any(a[0] == "wevtutil" for a in asked), asked)
+    finally:
+        K.CFG["log"] = was_log
+        previous.unlink(missing_ok=True)
+        if was_previous is not None:
+            previous.write_bytes(was_previous)
+
+
 def test_config_template():
     print("config.default.json")
     template = K.read_json(Path(K.HERE) / "config.default.json")
@@ -2425,6 +2540,7 @@ def main():
                  test_config_encoding, test_problems,
                  test_unhandled_errors_reach_the_log,
                  test_a_hard_crash_is_reported_by_the_next_start,
+                 test_windows_crash_records_reach_the_log,
                  test_config_template,
                  test_texts):
         test()

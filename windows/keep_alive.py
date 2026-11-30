@@ -25,6 +25,7 @@ the session, so "works while the screen is locked" is satisfied anyway.
 """
 
 import ctypes
+import faulthandler
 import json
 import math
 import os
@@ -353,6 +354,78 @@ if __name__ == "__main__":
     # As early as the log allows, so the rest of the start-up (the engine,
     # the audio library) is covered too. The window joins in main().
     install_crash_hooks()
+
+
+# A crash below Python - an access violation in a driver or the audio library
+# - ends the process before any hook above can run. faulthandler writes the
+# stack into this file at that moment; the next start copies it into the log.
+CRASH_TRACE = DATA / "crash-trace.txt"
+CRASH_TRACE_LINES = 40
+_trace_file = None
+
+
+def _short_paths(line):
+    """`File "C:\\Users\\...\\windows\\keep_alive.py"` -> `windows/keep_alive.py`,
+    for the same reason log_crash() shortens them."""
+    return re.sub(r'File "([^"]+)"',
+                  lambda m: 'File "' + "/".join(Path(m[1]).parts[-2:]) + '"',
+                  line)
+
+
+def start_crash_trace():
+    """Report what the previous run left behind, then arm the trace for this one.
+
+    Only for the instance that really runs (after the single-instance check):
+    a second copy opening the file would wipe the trace of the one running.
+
+    Measured 30.11.2026 before relying on it: 30 pulses with the volume
+    correction on (COM reads, PortAudio) under faulthandler wrote nothing - a
+    handled Windows exception would have shown up as a false crash.
+    """
+    global _trace_file
+    try:
+        earlier = (CRASH_TRACE.read_text(encoding="utf-8", errors="replace")
+                   .strip() if CRASH_TRACE.is_file() else "")
+    except OSError as error:
+        _trace_trouble(error)
+        earlier = ""
+    if earlier:
+        lines = earlier.splitlines()
+        log("The previous run crashed below Python; what it left behind:")
+        for line in lines[:CRASH_TRACE_LINES]:
+            if line.strip():
+                log("  " + _short_paths(line.rstrip()))
+        if len(lines) > CRASH_TRACE_LINES:
+            log(f"  ...and {len(lines) - CRASH_TRACE_LINES} more lines")
+    try:
+        # "w" empties it: what was in it is in the log now.
+        _trace_file = CRASH_TRACE.open("w", encoding="utf-8")
+        faulthandler.enable(_trace_file)
+    except (OSError, RuntimeError, ValueError) as error:
+        _trace_trouble(error)
+        _trace_file = None
+
+
+def _trace_trouble(error):
+    # Runs after log_pending_problems(), so it goes to the log here as well.
+    problem("warn_trace", error=str(error))
+    log(texts.en("warn_trace", error=str(error)))
+
+
+def stop_crash_trace():
+    """A clean end: disarm and leave the file empty for the next start."""
+    global _trace_file
+    if _trace_file is None:
+        return
+    faulthandler.disable()
+    try:
+        _trace_file.seek(0)
+        _trace_file.truncate()
+        _trace_file.close()
+    except OSError as error:
+        # The next start would report this run as a crash - say why here.
+        log(f"Could not empty {CRASH_TRACE.name}: {error}")
+    _trace_file = None
 
 
 # ---------------------------------------------------------------- audio
@@ -3276,6 +3349,7 @@ def main():
     log("=" * 50)
     log(f"Start. Every {CFG['interval_s']} s: {CFG['freq_hz']} Hz, "
         f"{CFG['amp_percent']} %, {CFG['duration_s']} s.")
+    start_crash_trace()
 
     root = tk.Tk()
     install_crash_hooks(root)
@@ -3302,6 +3376,7 @@ def main():
         # it would mean a message about a failure to tidy up an icon the user
         # can no longer see - and there is nowhere left to show it anyway.
         pass
+    stop_crash_trace()
     log("Ended.")
     return 0
 

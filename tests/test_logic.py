@@ -2068,6 +2068,87 @@ def test_unhandled_errors_reach_the_log():
         K.PROBLEMS[:] = was_problems
 
 
+def test_a_hard_crash_is_reported_by_the_next_start():
+    """A crash Python itself cannot handle reaches the log at the next start.
+
+    An access violation inside a driver or the audio library ends the process
+    before any Python hook runs. faulthandler writes the stack into a file
+    kept open for the whole run; the next start copies it into the log.
+    """
+    print("a hard crash is reported by the next start")
+    import faulthandler
+    import tempfile
+    needed = ("start_crash_trace", "stop_crash_trace", "CRASH_TRACE")
+    if not all(hasattr(K, name) for name in needed):
+        check("the app keeps a crash trace", False,
+              f"missing: {[n for n in needed if not hasattr(K, n)]}")
+        return
+    folder = Path(tempfile.mkdtemp())
+    was_trace, was_log = K.CRASH_TRACE, K.CFG.get("log", True)
+    was_problems = list(K.PROBLEMS)
+    try:
+        K.CFG["log"] = True
+        K.PROBLEMS.clear()
+        K.CRASH_TRACE = folder / "crash-trace.txt"
+        K.CRASH_TRACE.write_text(
+            "Windows fatal exception: access violation\n\n"
+            "Current thread 0x00001234 (most recent call first):\n"
+            '  File "C:\\Users\\Someone\\Apps\\windows\\keep_alive.py", '
+            "line 950 in play\n", encoding="utf-8")
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        K.start_crash_trace()
+        written = K.LOG_PATH.read_text(encoding="utf-8")
+        check("the previous run's crash is copied into the log",
+              "access violation" in written and "line 950 in play" in written,
+              written)
+        check("with file names only, not the user's folders",
+              "Users" not in written and ":\\" not in written
+              and "windows/keep_alive.py" in written, written)
+        check("the trace is armed for this run", faulthandler.is_enabled())
+        # Emptied at once, not only at a clean end: a run that crashes too
+        # would otherwise hand the next start the old trace a second time.
+        check("on an emptied file, so an old crash is never reported twice",
+              K.CRASH_TRACE.stat().st_size == 0, K.CRASH_TRACE.stat().st_size)
+        # Something written into the trace during a run that then ends
+        # cleanly (a Windows exception that was handled after all) is not a
+        # crash, and the next start must not call it one.
+        faulthandler.dump_traceback(K._trace_file)
+        K.stop_crash_trace()
+        check("a clean end disarms it", not faulthandler.is_enabled())
+        check("and leaves the file empty, so the next start says nothing",
+              K.CRASH_TRACE.read_text(encoding="utf-8") == "",
+              K.CRASH_TRACE.read_text(encoding="utf-8"))
+
+        # The counter-case: an empty trace is a clean previous run.
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        K.start_crash_trace()
+        K.stop_crash_trace()
+        check("a clean previous run writes nothing",
+              K.LOG_PATH.read_text(encoding="utf-8") == "",
+              K.LOG_PATH.read_text(encoding="utf-8"))
+
+        # A trace that cannot be set up must be said, not swallowed. A folder
+        # in place of the file makes opening it fail.
+        K.CRASH_TRACE = folder / "is-a-folder"
+        K.CRASH_TRACE.mkdir()
+        K.start_crash_trace()
+        check("a trace that cannot be set up is reported",
+              [k for k, _ in K.PROBLEMS] == ["warn_trace"], K.PROBLEMS)
+        K.stop_crash_trace()
+    finally:
+        if faulthandler.is_enabled():
+            K.stop_crash_trace()
+        K.CRASH_TRACE = was_trace
+        K.CFG["log"] = was_log
+        K.PROBLEMS[:] = was_problems
+        for leftover in folder.glob("*"):
+            if leftover.is_dir():
+                leftover.rmdir()
+            else:
+                leftover.unlink()
+        folder.rmdir()
+
+
 def test_config_template():
     print("config.default.json")
     template = K.read_json(Path(K.HERE) / "config.default.json")
@@ -2342,7 +2423,9 @@ def main():
                  test_the_volume_correction,
                  test_one_endpoint_that_will_not_answer,
                  test_config_encoding, test_problems,
-                 test_unhandled_errors_reach_the_log, test_config_template,
+                 test_unhandled_errors_reach_the_log,
+                 test_a_hard_crash_is_reported_by_the_next_start,
+                 test_config_template,
                  test_texts):
         test()
     print()

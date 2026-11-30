@@ -152,6 +152,8 @@ CS = {
                        "nový soubor, takže roste dál. ({error})",
     "warn_log_open": "Log se nepodařilo otevřít. Hledej ho v {path}. ({error})",
     "warn_open": "Tohle se nepodařilo otevřít: {path} ({error})",
+    "warn_tk": "V okně aplikace došlo k neočekávané chybě ({error}). "
+               "Podrobnosti jsou v logu.",
     "warn_twin": "Korekce hlasitosti se u zařízení „{name}“ neuplatní: víc "
                  "výstupů se liší jen číslem portu a nejde poznat, který je "
                  "ten správný. Impulz jde ven tak, jak je nastavený; pomůže "
@@ -384,6 +386,8 @@ EN = {
     "warn_log_open": "The log could not be opened. It lives in {path}. "
                      "({error})",
     "warn_open": "This could not be opened: {path} ({error})",
+    "warn_tk": "Something in the app window went wrong unexpectedly "
+               "({error}). The details are in the log.",
     "warn_twin": "The volume correction does not apply to “{name}”: several "
                  "outputs differ only by their port number and there is no "
                  "telling which one it is. The pulse goes out as set; "

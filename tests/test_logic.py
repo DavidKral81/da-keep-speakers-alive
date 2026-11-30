@@ -1968,6 +1968,106 @@ def test_problems():
         folder.rmdir()
 
 
+def test_unhandled_errors_reach_the_log():
+    """An error nothing caught leaves its trace in the log.
+
+    The packaged build has no console: an error that ends the app, a thread or
+    a window callback used to go nowhere at all - Tk prints callback errors to
+    sys.stderr, which is None there, and the log showed only a "Start." with no
+    "Ended." before it.
+    """
+    print("unhandled errors reach the log")
+    import threading
+    needed = ("install_crash_hooks", "log_crash")
+    if not all(hasattr(K, name) for name in needed):
+        check("the app has its own handlers for unhandled errors", False,
+              f"missing: {[n for n in needed if not hasattr(K, n)]}")
+        return
+
+    # Importing must leave the hooks alone. The tests import the app and only
+    # then redirect the log; hooks taken over at import would write a test's
+    # own crash into the user's real log.
+    check("importing the app does not take over the error hooks",
+          sys.excepthook is sys.__excepthook__
+          and threading.excepthook is threading.__excepthook__)
+
+    def raised(error):
+        def deeper():
+            raise error
+        try:
+            deeper()
+        except BaseException as caught:
+            return type(caught), caught, caught.__traceback__
+
+    def written():
+        return (K.LOG_PATH.read_text(encoding="utf-8")
+                if K.LOG_PATH.exists() else "")
+
+    class FakeRoot:
+        pass
+
+    was_hooks = sys.excepthook, threading.excepthook
+    was_problems, was_log = list(K.PROBLEMS), K.CFG.get("log", True)
+    try:
+        K.CFG["log"] = True
+        K.PROBLEMS.clear()
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        K.log_crash("main", *raised(ValueError("boom one")))
+        text = written()
+        check("an error that ends the app is written with its type and text",
+              "Unhandled error (main): ValueError: boom one" in text, text)
+        check("and with where it happened",
+              "test_logic.py" in text and "in deeper" in text, text)
+        check("but without the folders it lives in (user's name, profile)",
+              ":\\" not in text and "Users" not in text, text)
+
+        K.log_crash("main", *raised(ValueError("boom one")))
+        check("the same error twice is written once",
+              written().count("boom one") == 1, written())
+        K.log_crash("main", *raised(ValueError("boom two")))
+        check("a different one is written again",
+              "boom two" in written(), written())
+
+        root = FakeRoot()
+        K.install_crash_hooks(root)
+        check("the hooks are installed when asked",
+              sys.excepthook is not sys.__excepthook__
+              and threading.excepthook is not threading.__excepthook__
+              and callable(getattr(root, "report_callback_exception", None)))
+
+        sys.excepthook(*raised(KeyError("main hook")))
+        check("the main hook writes to the log", "main hook" in written(),
+              written())
+
+        root.report_callback_exception(*raised(TypeError("in a callback")))
+        check("a window callback error is written",
+              "Unhandled error (window): TypeError: in a callback" in written(),
+              written())
+        check("and shown in the window",
+              [k for k, _ in K.PROBLEMS] == ["warn_tk"], K.PROBLEMS)
+
+        def die(error):
+            raise error
+        worker = threading.Thread(target=die, args=(RuntimeError("in a thread"),),
+                                  name="probe-thread")
+        worker.start()
+        worker.join()
+        check("an error that ends a thread is written, with the thread's name",
+              "Unhandled error (thread probe-thread): RuntimeError: in a thread"
+              in written(), written())
+
+        before = written()
+        quiet = threading.Thread(target=die, args=(SystemExit(0),))
+        quiet.start()
+        quiet.join()
+        check("a thread that simply exits is not an error",
+              written() == before, written()[len(before):])
+    finally:
+        sys.excepthook, threading.excepthook = was_hooks
+        K.CFG["log"] = was_log
+        K.PROBLEMS[:] = was_problems
+
+
 def test_config_template():
     print("config.default.json")
     template = K.read_json(Path(K.HERE) / "config.default.json")
@@ -2241,7 +2341,8 @@ def main():
                  test_a_speaker_plugged_in_gets_the_pulse_at_once,
                  test_the_volume_correction,
                  test_one_endpoint_that_will_not_answer,
-                 test_config_encoding, test_problems, test_config_template,
+                 test_config_encoding, test_problems,
+                 test_unhandled_errors_reach_the_log, test_config_template,
                  test_texts):
         test()
     print()

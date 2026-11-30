@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
@@ -274,6 +275,84 @@ def log_pending_problems():
     """
     for key, args in list(PROBLEMS):
         log(texts.en(key, **args))
+
+
+# ------------------------------------------------------- unhandled errors
+
+# What has been written this run, so an error repeating itself - a window
+# callback fires 25 times a second while the pulse bar runs - cannot push the
+# real history out through the 2 MB rotation.
+_crashes_said = set()
+CRASH_FRAMES = 12        # the innermost frames are the ones that tell
+
+
+def log_crash(where, kind, value, tb):
+    """Write an error nothing else caught into the log, with where it happened.
+
+    The packaged build has no console. Before this, an error that ended the
+    app, a thread or a window callback went nowhere: the log just showed a
+    "Start." with no "Ended." before it, and nothing said why.
+
+    Files are named by their last two parts only. The full path lives in the
+    user's profile (their name, a synced drive), and none of that helps to
+    find the line.
+    """
+    frames = traceback.extract_tb(tb)[-CRASH_FRAMES:] if tb else []
+    first = f"Unhandled error ({where}): {kind.__name__}: {value}"
+    last = (f"{frames[-1].filename}:{frames[-1].lineno}" if frames else "")
+    signature = (first, last)
+    if signature in _crashes_said:
+        return
+    _crashes_said.add(signature)
+    log(first)
+    for frame in frames:
+        short = "/".join(Path(frame.filename).parts[-2:])
+        log(f"  at {short}:{frame.lineno} in {frame.name}")
+
+
+def _main_crashed(kind, value, tb):
+    log_crash("main", kind, value, tb)
+    if NO_DIALOG:
+        # The packaged build shows its own "Unhandled exception" box after
+        # this hook returns, and waits for someone to close it. A test run
+        # must not wait for anyone.
+        os._exit(1)
+
+
+def _thread_crashed(args):
+    if issubclass(args.exc_type, SystemExit):
+        return              # a thread that simply ends is not an error
+    name = args.thread.name if args.thread else "?"
+    log_crash(f"thread {name}", args.exc_type, args.exc_value,
+              args.exc_traceback)
+
+
+def install_crash_hooks(root=None):
+    """Route errors nothing caught into the log.
+
+    Only for the running app, never on import: the tests import this module
+    and only then redirect the log, so hooks taken over at import would write
+    a test's own crash into the user's real log.
+
+    Measured on a --windowed PyInstaller build (30.11.2026): it calls
+    sys.excepthook first and only then shows its own message box, so the hook
+    is enough and the box stays as the thing the user sees.
+    """
+    sys.excepthook = _main_crashed
+    threading.excepthook = _thread_crashed
+    if root is not None:
+        def callback_crashed(kind, value, tb):
+            # Tk prints these to sys.stderr - None in the packaged build -
+            # and carries on, so the window would just stop doing something.
+            log_crash("window", kind, value, tb)
+            problem("warn_tk", error=f"{kind.__name__}: {value}")
+        root.report_callback_exception = callback_crashed
+
+
+if __name__ == "__main__":
+    # As early as the log allows, so the rest of the start-up (the engine,
+    # the audio library) is covered too. The window joins in main().
+    install_crash_hooks()
 
 
 # ---------------------------------------------------------------- audio
@@ -3199,6 +3278,7 @@ def main():
         f"{CFG['amp_percent']} %, {CFG['duration_s']} s.")
 
     root = tk.Tk()
+    install_crash_hooks(root)
     root.withdraw()
     settings = Settings(root)
     tray = TrayIcon(root, settings)

@@ -232,6 +232,18 @@ QUIT_AFTER = 0.0
 if "--quit-after" in sys.argv:
     QUIT_AFTER = float(sys.argv[sys.argv.index("--quit-after") + 1])
 
+# --crash main|tk|thread|native|none: crash on purpose, for tests\test_crash.py.
+# Only together with --no-dialog and --quit-after, so a stray switch can never
+# make a normal start crash or hang on a message box. In this mode the check
+# for a running instance is skipped: the test runs a copy next to the app the
+# user has running (a second tray icon for a few seconds).
+CRASHES = ("main", "tk", "thread", "native", "none")
+CRASH = ""
+if ("--crash" in sys.argv and NO_DIALOG and QUIT_AFTER
+        and sys.argv.index("--crash") + 1 < len(sys.argv)
+        and sys.argv[sys.argv.index("--crash") + 1] in CRASHES):
+    CRASH = sys.argv[sys.argv.index("--crash") + 1]
+
 
 LOG_MAX = 2_000_000      # 2 MB, then a new file is started
 
@@ -3436,6 +3448,26 @@ def watch(root, tray):
     root.after(2000, watch, root, tray)
 
 
+def crash_on_purpose(root):
+    """--crash: each of the four ways the app can die, for tests\\test_crash.py.
+
+    native reads address 0 through a ctypes field - that read is NOT guarded
+    the way a ctypes function call is (which turns the access violation into
+    OSError), so the process really dies below Python and Windows records it.
+    """
+    log(f"Test run (--crash {CRASH}).")
+    if CRASH == "main":
+        raise RuntimeError("crash on purpose (--crash main)")
+    if CRASH == "tk":
+        root.after(300, lambda: 1 / 0)
+    elif CRASH == "thread":
+        def die():
+            raise RuntimeError("crash on purpose (--crash thread)")
+        threading.Thread(target=die, name="crash-test", daemon=True).start()
+    elif CRASH == "native":
+        root.after(300, lambda: ctypes.c_int.from_address(0).value)
+
+
 def main():
     # First of all, before ANY branch returns: --pulse and --autostart both
     # end without a window and without reaching the start line below, so
@@ -3456,7 +3488,7 @@ def main():
         error = ENGINE.send(" (--pulse)")
         return 1 if error else 0
 
-    if already_running():
+    if not CRASH and already_running():
         log("The app is already running - not starting a second instance.")
         if not NO_DIALOG:
             user32.MessageBoxW(0, tx("msg_already_running"), APP_NAME, 0x40)
@@ -3484,6 +3516,8 @@ def main():
         root.after(200, settings.open)
     if QUIT_AFTER:
         root.after(int(QUIT_AFTER * 1000), root.quit)
+    if CRASH:
+        crash_on_purpose(root)
     root.mainloop()
 
     ENGINE.stop.set()

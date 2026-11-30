@@ -1,0 +1,232 @@
+"""Test that every way the packaged app can die ends up in its log - once.
+
+Runs a COPY of the built program (installer\\_build\\dist) from a fresh
+temp folder, with APPDATA redirected there too, so neither the installed app
+nor its log or settings are touched. The copy is started with
+--crash <main|tk|thread|native|none>, which only works together with
+--no-dialog and --quit-after; in that mode it skips the check for a running
+instance, so a second tray icon shows up for a few seconds.
+
+native really crashes the process below Python: Windows writes an
+"Application Error" record of it and may keep a crash report in
+C:\\ProgramData\\Microsoft\\Windows\\WER. The next start must copy both the
+faulthandler trace and that record into the log.
+
+Run:  .venv\\Scripts\\python.exe tests\\test_crash.py
+      (after installer\\build_installer.ps1; without the built program the
+      test says SKIPPED and ends with 2, so it cannot pass by not running)
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass        # not a real stream - only prettier console text is lost
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILT = ROOT / "installer" / "_build" / "dist" / "DaKeepSpeakersAlive"
+# --built <folder>: run against another build - the way to prove this test
+# fails on a build that was broken on purpose.
+if "--built" in sys.argv:
+    BUILT = Path(sys.argv[sys.argv.index("--built") + 1])
+APP = "Da Keep Speakers Alive"
+FAILED = []
+
+
+def check(name, condition, detail=""):
+    print(f"  {'ok  ' if condition else 'FAIL'}  {name}"
+          + (f"   {detail}" if detail and not condition else ""))
+    if not condition:
+        FAILED.append(name)
+
+
+def windows_of(pid):
+    """Titles of the visible top-level windows the process has open."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    titles = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd):
+            buffer = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, buffer, 256)
+            titles.append(buffer.value)
+        return True
+
+    user32.EnumWindows(each, 0)
+    return titles
+
+
+def run(exe, env, *args, limit=40):
+    """Start the copy, wait for it to end.
+
+    A message box from the packaged build ("Unhandled exception in script")
+    is a FAIL the moment it shows up, and the copy is killed right away: it
+    would otherwise wait for someone to close it - and if someone at the
+    computer did, the run would look as if it had ended on its own.
+    """
+    process = subprocess.Popen([str(exe), *args], env=env)
+    try:
+        until = time.monotonic() + limit
+        while time.monotonic() < until:
+            if process.poll() is not None:
+                return process.returncode
+            boxes = [t for t in windows_of(process.pid)
+                     if "Unhandled exception" in t or t == "Error"]
+            if boxes:
+                check(f"{' '.join(args)} shows no message box", False, boxes)
+                return None
+            time.sleep(0.2)
+        check(f"{' '.join(args)} ends on its own", False,
+              f"killed after {limit} s")
+        return None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+
+
+def windows_has_record(exe, wait=40):
+    """Wait until Windows has written its crash record of this very copy."""
+    query = ("*[System[Provider[@Name='Application Error'] and (EventID=1000)"
+             " and TimeCreated[timediff(@SystemTime) <= 600000]] and "
+             "EventData[Data[@Name='AppName']='DaKeepSpeakersAlive.exe']]")
+    until = time.monotonic() + wait
+    while time.monotonic() < until:
+        done = subprocess.run(["wevtutil", "qe", "Application", "/q:" + query,
+                               "/f:xml", "/rd:true", "/c:20", "/uni:true"],
+                              capture_output=True, creationflags=0x08000000)
+        if done.returncode == 0 and str(exe) in done.stdout.decode("utf-16",
+                                                                   "replace"):
+            return True
+        time.sleep(1)
+    return False
+
+
+def main():
+    print("Crashes of the packaged app reach its log")
+    if not (BUILT / "DaKeepSpeakersAlive.exe").exists():
+        print(f"SKIPPED - no built program in {BUILT}; run "
+              "installer\\build_installer.ps1 first")
+        return 2
+
+    real_log = Path(os.environ["APPDATA"]) / APP / "keep_alive.log"
+    real_before = (real_log.read_text(encoding="utf-8", errors="replace")
+                   .count("Test run (--crash") if real_log.exists() else 0)
+
+    # A new folder every run: Windows keeps the crash records of earlier runs,
+    # and a record of THIS path is what the app is supposed to report.
+    work = Path(tempfile.mkdtemp(prefix="dksa-crash-test-"))
+    try:
+        program = work / "program"
+        shutil.copytree(BUILT, program)
+        exe = program / "DaKeepSpeakersAlive.exe"
+        profile = work / "AppData"
+        data = profile / APP
+        data.mkdir(parents=True)
+        # Switched off: the copy must not send pulses to the user's speakers.
+        (data / "config.json").write_text(json.dumps(
+            {"active": False, "log": True, "language": "en"}),
+            encoding="utf-8")
+        env = dict(os.environ, APPDATA=str(profile))
+        log = data / "keep_alive.log"
+
+        def written():
+            return log.read_text(encoding="utf-8") if log.exists() else ""
+
+        test = ("--no-dialog", "--quit-after")
+
+        print("an unknown --crash value is ignored")
+        code = run(exe, env, "--crash", "bogus", *test, "3")
+        check("it ends normally", code == 0, code)
+        check("and crashes nothing", "Test run" not in written()
+              and "Unhandled error" not in written(), written())
+
+        print("native: the process dies below Python")
+        code = run(exe, env, "--crash", "native", *test, "5")
+        check("it really dies of an access violation", code == 0xC0000005,
+              hex(code) if code is not None else code)
+        check("Windows records the crash of this copy",
+              windows_has_record(exe))
+        trace = data / "crash-trace.txt"
+        check("faulthandler wrote its trace", trace.exists() and trace
+              .read_text(encoding="utf-8", errors="replace").strip() != "")
+
+        print("tk: an error in a window callback")
+        code = run(exe, env, "--crash", "tk", *test, "4")
+        text = written()
+        check("the app carries on and ends normally", code == 0
+              and text.rstrip().endswith("Ended."), code)
+        check("its start reported the native crash's trace",
+              "The previous run crashed below Python" in text
+              and "Windows fatal exception" in text, text[-600:])
+        check("and the record Windows keeps of it",
+              "Windows recorded a crash of this program" in text
+              and "c0000005" in text, text[-600:])
+        check("the callback error is in the log",
+              "Unhandled error (window): ZeroDivisionError" in text,
+              text[-600:])
+
+        print("thread: an error that ends a thread")
+        code = run(exe, env, "--crash", "thread", *test, "4")
+        check("the app carries on and ends normally", code == 0, code)
+        check("the thread's error is in the log",
+              "Unhandled error (thread crash-test): RuntimeError" in written(),
+              written()[-400:])
+
+        print("main: an error that ends the app")
+        code = run(exe, env, "--crash", "main", *test, "4")
+        check("the app ends with 1, without a message box", code == 1, code)
+        check("the error is in the log",
+              "Unhandled error (main): RuntimeError: crash on purpose"
+              in written(), written()[-400:])
+
+        print("and a clean start after all that")
+        code = run(exe, env, "--crash", "none", *test, "3")
+        text = written()
+        check("ends normally", code == 0 and text.rstrip().endswith("Ended."),
+              code)
+        for what, needle in (
+                ("the native trace", "The previous run crashed below Python"),
+                ("the Windows record", "Windows recorded a crash"),
+                ("the callback error", "Unhandled error (window)"),
+                ("the thread error", "Unhandled error (thread"),
+                ("the main error", "Unhandled error (main)")):
+            check(f"{what} is in the log exactly once",
+                  text.count(needle) == 1, text.count(needle))
+        check("no path from the user's profile in the log",
+              "\\Users\\" not in text and str(work) not in text,
+              [l for l in text.splitlines() if "Users" in l][:3])
+
+        real_after = (real_log.read_text(encoding="utf-8", errors="replace")
+                      .count("Test run (--crash") if real_log.exists() else 0)
+        check("the real log of the installed app was not written into",
+              real_after == real_before, real_after - real_before)
+    finally:
+        # ignore_errors: Windows holds the libraries of a process that has
+        # only just ended, and nothing depends on the folder being gone.
+        shutil.rmtree(work, ignore_errors=True)
+
+    print()
+    if FAILED:
+        print(f"{len(FAILED)} check(s) FAILED: {', '.join(FAILED)}")
+        return 1
+    print("all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

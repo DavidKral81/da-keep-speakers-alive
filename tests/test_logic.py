@@ -2028,6 +2028,15 @@ def test_unhandled_errors_reach_the_log():
         check("a different one is written again",
               "boom two" in written(), written())
 
+        # The error's own text often carries a full path (a file that would
+        # not open) - the user's profile folder must not get into the log.
+        home = str(Path.home())
+        K.log_crash("main", *raised(FileNotFoundError(
+            f"{home}\\Documents\\settings.json")))
+        check("the user's profile folder in an error text is masked",
+              home not in written() and "%USERPROFILE%" in written(),
+              written()[-200:])
+
         root = FakeRoot()
         K.install_crash_hooks(root)
         check("the hooks are installed when asked",
@@ -2127,8 +2136,39 @@ def test_a_hard_crash_is_reported_by_the_next_start():
               K.LOG_PATH.read_text(encoding="utf-8") == "",
               K.LOG_PATH.read_text(encoding="utf-8"))
 
+        # The log cannot take the trace (locked, read-only, switched off): the
+        # trace is the only record of that crash and must not be emptied.
+        K.CRASH_TRACE.write_text("Windows fatal exception: access violation\n",
+                                 encoding="utf-8")
+        was_log_path = K.LOG_PATH
+        K.LOG_PATH = folder          # a folder: every write to it fails
+        try:
+            K.start_crash_trace()
+            K.stop_crash_trace()
+        finally:
+            K.LOG_PATH = was_log_path
+        kept = K.CRASH_TRACE.with_name("crash-trace.1.txt")
+        check("a trace the log could not take is kept aside, not emptied",
+              kept.exists() and "access violation"
+              in kept.read_text(encoding="utf-8"),
+              kept.read_text(encoding="utf-8") if kept.exists() else "none")
+
+        # A damaged or enormous trace must not hold up the start or flood
+        # the log: it is cut by size, by line count and by line length.
+        K.CRASH_TRACE.write_text("x" * 500_000 + "\n" + "line\n" * 5000,
+                                 encoding="utf-8")
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        K.start_crash_trace()
+        K.stop_crash_trace()
+        lines = K.LOG_PATH.read_text(encoding="utf-8").splitlines()
+        check("a huge trace is cut to size",
+              0 < len(lines) <= K.CRASH_TRACE_LINES + 2
+              and max(len(line) for line in lines) < 400,
+              (len(lines), max((len(line) for line in lines), default=0)))
+
         # A trace that cannot be set up must be said, not swallowed. A folder
         # in place of the file makes opening it fail.
+        K.PROBLEMS.clear()
         K.CRASH_TRACE = folder / "is-a-folder"
         K.CRASH_TRACE.mkdir()
         K.start_crash_trace()
@@ -2188,7 +2228,7 @@ def test_windows_crash_records_reach_the_log():
     def windows(events, exit_code=0):
         def run(args):
             asked.append(args)
-            if args[0] == "whoami":
+            if args[0].lower().endswith("whoami.exe"):
                 return 0, f'"pc\\someone","{sid}"\r\n'.encode(), b""
             # /uni:true: the output is UTF-16 with a byte order mark, the
             # error text UTF-16 without one - both as measured
@@ -2219,10 +2259,24 @@ def test_windows_crash_records_reach_the_log():
               "11111111" not in text, text)
         check("with the module's name only, not where it lives",
               "Users" not in text and ":\\" not in text, text)
-        query = next((a for a in asked if a[0] == "wevtutil"), [])
+        query = next((a for a in asked
+                      if a[0].lower().endswith("wevtutil.exe")), [])
         check("the query names this program, this user and 14 days",
               any("DaKeepSpeakersAlive.exe" in a and sid in a
                   and "1209600000" in a for a in query), query)
+        # By the full path of the system folder: a bare name is looked up
+        # in the program's own folder and the current one first.
+        check("both tools are run from the Windows system folder",
+              len(asked) >= 2 and all(Path(a[0]).is_absolute()
+                                      and Path(a[0]).parent.name.lower()
+                                      == "system32" for a in asked),
+              [a[0] for a in asked])
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        K.report_windows_crashes(exe, run=windows([ours, ours]))
+        check("the same record twice in one answer is written once",
+              written().count("84e43fa0") == 1, written())
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        K.report_windows_crashes(exe, run=windows([ours]))
 
         K.report_windows_crashes(exe, run=windows([ours]))
         check("the same record is not copied twice",
@@ -2246,6 +2300,12 @@ def test_windows_crash_records_reach_the_log():
         text = written()
         check("at most 10 records, then how many more",
               text.count("[report ") == 10 and "...and 3 more" in text, text)
+        # Windows answers newest first (/rd:true): the newest ten are the
+        # ones shown, written oldest first like the rest of the log.
+        check("and those ten are the newest, oldest of them first",
+              "000000000000]" in text and "000000000012]" not in text
+              and text.index("000000000009]") < text.index("000000000000]"),
+              text)
 
         K.LOG_PATH.write_text("", encoding="utf-8")
         K.report_windows_crashes(exe, run=windows([], exit_code=5))
@@ -2253,10 +2313,21 @@ def test_windows_crash_records_reach_the_log():
               "Could not read the crash records of Windows" in written()
               and "query refused" in written(), written())
 
+        def refusing(args):
+            if args[0].lower().endswith("whoami.exe"):
+                return 0, f'"pc\\someone","{sid}"\r\n'.encode(), b""
+            raise OSError(f"could not run {args} for {sid}")
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        K.report_windows_crashes(exe, run=refusing)
+        check("and the user's SID does not get into the log with it",
+              "Could not read" in written() and sid not in written(),
+              written())
+
         asked.clear()
         K.report_windows_crashes(r"C:\Apps\Da Keep'.exe", run=windows([ours]))
         check("a program name that does not fit the query is never put in it",
-              not any(a[0] == "wevtutil" for a in asked), asked)
+              not any(a[0].lower().endswith("wevtutil.exe") for a in asked),
+              asked)
     finally:
         K.CFG["log"] = was_log
         previous.unlink(missing_ok=True)

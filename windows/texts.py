@@ -155,7 +155,8 @@ CS = {
     "warn_tk": "V okně aplikace došlo k neočekávané chybě ({error}). "
                "Podrobnosti jsou v logu.",
     "warn_trace": "Záznam pro případ pádu se nepodařilo připravit, takže "
-                  "tvrdý pád aplikace by v logu nezanechal stopu. ({error})",
+                  "tvrdý pád aplikace by nezanechal vlastní stopu; do logu "
+                  "se dostane jen záznam Windows. ({error})",
     "warn_twin": "Korekce hlasitosti se u zařízení „{name}“ neuplatní: víc "
                  "výstupů se liší jen číslem portu a nejde poznat, který je "
                  "ten správný. Impulz jde ven tak, jak je nastavený; pomůže "
@@ -391,7 +392,8 @@ EN = {
     "warn_tk": "Something in the app window went wrong unexpectedly "
                "({error}). The details are in the log.",
     "warn_trace": "The crash record could not be set up, so a hard crash of "
-                  "the app would leave no trace in the log. ({error})",
+                  "the app would leave no trace of its own; only the record "
+                  "Windows keeps would reach the log. ({error})",
     "warn_twin": "The volume correction does not apply to “{name}”: several "
                  "outputs differ only by their port number and there is no "
                  "telling which one it is. The pulse goes out as set; "

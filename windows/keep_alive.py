@@ -239,7 +239,8 @@ if "--quit-after" in sys.argv:
 # user has running (a second tray icon for a few seconds).
 CRASHES = ("main", "tk", "thread", "native", "none")
 CRASH = ""
-if ("--crash" in sys.argv and NO_DIALOG and QUIT_AFTER
+if ("--crash" in sys.argv and NO_DIALOG
+        and math.isfinite(QUIT_AFTER) and QUIT_AFTER > 0
         and sys.argv.index("--crash") + 1 < len(sys.argv)
         and sys.argv[sys.argv.index("--crash") + 1] in CRASHES):
     CRASH = sys.argv[sys.argv.index("--crash") + 1]
@@ -249,10 +250,12 @@ LOG_MAX = 2_000_000      # 2 MB, then a new file is started
 
 
 def log(msg):
+    """Write one line. True when it really reached the file - the crash trace
+    is emptied only once its copy in the log is known to be there."""
     line = f"{datetime.now():%d.%m.%Y %H:%M:%S}  {msg}"
     print(line)
     if not CFG.get("log", True):
-        return
+        return False
     try:
         # Rotation: once the size is exceeded the file moves aside as .1
         # (overwriting the previous .1) - so at most two files are kept.
@@ -269,10 +272,12 @@ def log(msg):
     try:
         with LOG_PATH.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
+        return True
     except OSError as error:
         # Cannot go into the log - the log is the thing that just failed. The
         # window shows it instead.
         problem("warn_log", error=str(error))
+        return False
 
 
 def log_pending_problems():
@@ -293,6 +298,23 @@ def log_pending_problems():
 
 # ------------------------------------------------------- unhandled errors
 
+_SID_TEXT = re.compile(r"S-1-5-21(?:-\d+)+")
+
+
+def _private(text):
+    """Mask what identifies the user in a text bound for the log.
+
+    An error's own text often carries a full path (a file that would not
+    open), and a failed system query its command line with the user's SID.
+    The manuals tell the user to report crash lines on the project page.
+    """
+    home = str(Path.home())
+    if len(home) > 3:                  # never mask a bare "C:\"
+        text = re.sub(re.escape(home), "%USERPROFILE%", text,
+                      flags=re.IGNORECASE)
+    return _SID_TEXT.sub("S-1-5-21-...", text)
+
+
 # What has been written this run, so an error repeating itself - a window
 # callback fires 25 times a second while the pulse bar runs - cannot push the
 # real history out through the 2 MB rotation.
@@ -312,7 +334,7 @@ def log_crash(where, kind, value, tb):
     find the line.
     """
     frames = traceback.extract_tb(tb)[-CRASH_FRAMES:] if tb else []
-    first = f"Unhandled error ({where}): {kind.__name__}: {value}"
+    first = _private(f"Unhandled error ({where}): {kind.__name__}: {value}")
     last = (f"{frames[-1].filename}:{frames[-1].lineno}" if frames else "")
     signature = (first, last)
     if signature in _crashes_said:
@@ -325,12 +347,15 @@ def log_crash(where, kind, value, tb):
 
 
 def _main_crashed(kind, value, tb):
-    log_crash("main", kind, value, tb)
-    if NO_DIALOG:
-        # The packaged build shows its own "Unhandled exception" box after
-        # this hook returns, and waits for someone to close it. A test run
-        # must not wait for anyone.
-        os._exit(1)
+    try:
+        log_crash("main", kind, value, tb)
+    finally:
+        if NO_DIALOG:
+            # The packaged build shows its own "Unhandled exception" box
+            # after this hook returns, and waits for someone to close it. A
+            # test run must not wait for anyone - not even when writing the
+            # log failed in here.
+            os._exit(1)
 
 
 def _thread_crashed(args):
@@ -374,6 +399,8 @@ if __name__ == "__main__":
 # stack into this file at that moment; the next start copies it into the log.
 CRASH_TRACE = DATA / "crash-trace.txt"
 CRASH_TRACE_LINES = 40
+CRASH_TRACE_BYTES = 64_000
+CRASH_LINE_CHARS = 300
 _trace_file = None
 
 
@@ -397,21 +424,39 @@ def start_crash_trace():
     """
     global _trace_file
     try:
-        earlier = (CRASH_TRACE.read_text(encoding="utf-8", errors="replace")
-                   .strip() if CRASH_TRACE.is_file() else "")
+        # Read by size, not whole: a damaged or enormous file must not hold
+        # up the start (faulthandler writes a few kB at most).
+        if CRASH_TRACE.is_file():
+            with CRASH_TRACE.open("rb") as f:
+                earlier = (f.read(CRASH_TRACE_BYTES)
+                           .decode("utf-8", errors="replace").strip())
+        else:
+            earlier = ""
     except OSError as error:
         _trace_trouble(error)
         earlier = ""
     if earlier:
         lines = earlier.splitlines()
-        log("The previous run crashed below Python; what it left behind:")
+        written = [log("The previous run crashed below Python; "
+                       "what it left behind:")]
         for line in lines[:CRASH_TRACE_LINES]:
             if line.strip():
-                log("  " + _short_paths(line.rstrip()))
+                written.append(log("  " + _private(_short_paths(
+                    line.rstrip()))[:CRASH_LINE_CHARS]))
         if len(lines) > CRASH_TRACE_LINES:
-            log(f"  ...and {len(lines) - CRASH_TRACE_LINES} more lines")
+            written.append(log(f"  ...and {len(lines) - CRASH_TRACE_LINES} "
+                               "more lines"))
+        if not all(written):
+            # The log did not take it (locked, read-only, switched off): this
+            # file is the only record of that crash, so it is set aside
+            # before the new run empties it.
+            try:
+                CRASH_TRACE.with_name("crash-trace.1.txt").write_text(
+                    earlier, encoding="utf-8")
+            except OSError as error:
+                _trace_trouble(error)
     try:
-        # "w" empties it: what was in it is in the log now.
+        # "w" empties it: what was in it is in the log now, or set aside.
         _trace_file = CRASH_TRACE.open("w", encoding="utf-8")
         faulthandler.enable(_trace_file)
     except (OSError, RuntimeError, ValueError) as error:
@@ -434,11 +479,12 @@ def stop_crash_trace():
     try:
         _trace_file.seek(0)
         _trace_file.truncate()
-        _trace_file.close()
     except OSError as error:
         # The next start would report this run as a crash - say why here.
         log(f"Could not empty {CRASH_TRACE.name}: {error}")
-    _trace_file = None
+    finally:
+        _trace_file.close()
+        _trace_file = None
 
 
 # Windows writes its own record of every crash ("Application Error", 1000),
@@ -459,17 +505,26 @@ def _run_quietly(args):
     return done.returncode, done.stdout, done.stderr
 
 
-def _already_in_log(marker):
-    for path in (LOG_PATH, LOG_PATH.with_suffix(".log.1")):
+def _logged_so_far():
+    """Both log files as one text, read once per start (up to 4 MB)."""
+    text = ""
+    for path in (LOG_PATH.with_suffix(".log.1"), LOG_PATH):
         try:
-            if path.exists() and marker in path.read_text(
-                    encoding="utf-8", errors="replace"):
-                return True
+            if path.exists():
+                text += path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             # Unreadable means "not known to be there": a record written twice
             # is a smaller harm than one never written.
             pass
-    return False
+    return text
+
+
+def _system_tool(name):
+    """Full path in the Windows system folder. A bare name would be looked up
+    in the program's own folder and the current one first."""
+    buffer = ctypes.create_unicode_buffer(260)
+    ctypes.windll.kernel32.GetSystemDirectoryW(buffer, 260)
+    return str(Path(buffer.value or r"C:\Windows\System32") / name)
 
 
 def report_windows_crashes(exe=None, run=None):
@@ -498,17 +553,20 @@ def report_windows_crashes(exe=None, run=None):
             "does not fit the query.")
         return
     try:
-        code, out, err = run(["whoami", "/user", "/fo", "csv", "/nh"])
+        code, out, err = run([_system_tool("whoami.exe"), "/user", "/fo",
+                              "csv", "/nh"])
         sid = out.decode("ascii", "replace").strip().split(",")[-1].strip('"')
         if code != 0 or not _SAFE_SID.match(sid):
-            raise OSError(f"whoami answered {code}: {out[:80]!r}")
+            # Not its output: that starts with the user's account name.
+            raise OSError(f"whoami answered {code} without a usable SID")
         query = ("*[System[Provider[@Name='Application Error'] and "
                  f"(EventID=1000) and Security[@UserID='{sid}'] and "
                  "TimeCreated[timediff(@SystemTime) <= "
                  f"{CRASH_RECORD_DAYS * 86_400_000}]] and "
                  f"EventData[Data[@Name='AppName']='{name}']]")
-        code, out, err = run(["wevtutil", "qe", "Application", "/q:" + query,
-                              "/f:xml", "/rd:true", "/c:200", "/uni:true"])
+        code, out, err = run([_system_tool("wevtutil.exe"), "qe",
+                              "Application", "/q:" + query, "/f:xml",
+                              "/rd:true", "/c:200", "/uni:true"])
         if code != 0:
             # With /uni:true the error text is UTF-16 too, but without the
             # byte order mark the output has (measured 30.11.2026).
@@ -519,10 +577,14 @@ def report_windows_crashes(exe=None, run=None):
     except Exception as error:
         # Everything, on purpose: this runs at start-up, and a check that
         # cannot be done must never stop the app. It is said, not swallowed.
-        log(f"Could not read the crash records of Windows: "
-            f"{type(error).__name__}: {error}")
+        # _private(): a failed or timed-out command carries its command line,
+        # and with it the user's SID.
+        log(_private(f"Could not read the crash records of Windows: "
+                     f"{type(error).__name__}: {error}"))
         return
 
+    logged = _logged_so_far()
+    taken = set()            # the same record twice in one answer
     new = []
     for event in events:
         data = {d.get("Name"): (d.text or "")
@@ -534,8 +596,9 @@ def report_windows_crashes(exe=None, run=None):
         marker = (f"[report {report}]" if report else
                   f"[run {data.get('ProcessId', '?')}-"
                   f"{data.get('ProcessCreationTime', '?')}]")
-        if _already_in_log(marker):
+        if marker in logged or marker in taken:
             continue
+        taken.add(marker)
         created = event.find(f"{_EVENT_NS}System/{_EVENT_NS}TimeCreated")
         stamp = created.get("SystemTime", "") if created is not None else ""
         try:
@@ -548,9 +611,9 @@ def report_windows_crashes(exe=None, run=None):
         new.append(f"Windows recorded a crash of this program at {when}: "
                    f"code {data.get('ExceptionCode', '?')} in {module} "
                    f"{marker}")
-    # Oldest first, like the rest of the log (the query reads newest first).
-    new.reverse()
-    for line in new[:CRASH_RECORDS_SHOWN]:
+    # The query reads newest first: the newest ten are the ones shown, and
+    # they go in oldest first, like the rest of the log.
+    for line in reversed(new[:CRASH_RECORDS_SHOWN]):
         log(line)
     if len(new) > CRASH_RECORDS_SHOWN:
         log(f"  ...and {len(new) - CRASH_RECORDS_SHOWN} more")

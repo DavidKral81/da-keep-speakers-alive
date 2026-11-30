@@ -459,6 +459,28 @@ keep_alive.log (kde leží, je v oddílu 10). Log je vždy anglicky.
   Impulz je slyšet, nebo praská
       Viz oddíl 6.
 
+  Aplikace spadla (ikona zmizela)
+      Log to řekne — hned, když Python chybu ještě zachytil,
+      jinak při dalším spuštění:
+        „Unhandled error (main / window / thread ...): ...“
+            chyba, kterou nic jiného nezachytilo, i s místem.
+            „window“ znamená, že selhala jen jedna akce v okně;
+            aplikace běží dál a okno to ukáže taky.
+        „The previous run crashed below Python; ...“
+            stopa, kterou spadlý běh zanechal (crash-trace.txt).
+        „Windows recorded a crash of this program at ...“
+            záznam, který si Windows vedou o každém pádu
+            (posledních 14 dní), opsaný do logu jednou.
+      Do logu jdou jen názvy souborů, žádné složky. Když se to
+      opakuje, nahlas to na stránce projektu i s těmito řádky.
+      Restart, odhlášení ani vypnutí Windows pád není: log pak jen
+      má „Start.“ bez „Ended.“ před ním.
+
+  „The crash record could not be set up ...“
+      Do crash-trace.txt v datové složce nejde zapisovat. Aplikace
+      běží normálně; jen pád pod Pythonem by nezanechal vlastní
+      stopu (Windows ho zaznamenají i tak).
+
   Ikona není vidět
       Bude schovaná pod šipkou skrytých ikon vpravo dole.
 
@@ -511,6 +533,9 @@ DATOVÁ SLOŽKA
       keep_alive.log       záznam událostí, vždy anglicky
                            (při 2 MB se odsune jako
                            keep_alive.log.1)
+      crash-trace.txt      když je vše v pořádku, je prázdný; po
+                           pádu pod Pythonem ho další spuštění
+                           opíše do logu a vyprázdní
 
 VE SLOŽCE PROJEKTU (zdrojový kód)
 
@@ -529,6 +554,8 @@ VE SLOŽCE PROJEKTU (zdrojový kód)
   tests\test_logic.py         kontroly bez zvuku a bez okna
   tests\test_window.py        kontroly okna
   tests\test_installer.py     celý cyklus instalace a odinstalace
+  tests\test_crash.py         každý způsob, jak sestavená aplikace
+                              může spadnout
   tests\preview.py            vykreslí okno do PNG
   docs\                       tyto návody
   start.bat                   spuštění aplikace
@@ -551,6 +578,11 @@ PŘEPÍNAČE APLIKACE
   start.bat --quit-after N    sám skončit po N sekundách (testy)
   start.bat --no-dialog       nikdy neukazovat okénko s hláškou
                               (testy)
+  --crash main|tk|thread|native|none
+                              úmyslný pád (tests\test_crash.py);
+                              jen spolu s --no-dialog a
+                              --quit-after, a pak se spustí i vedle
+                              běžící kopie
 
 MĚŘICÍ NÁSTROJ
 
@@ -593,6 +625,15 @@ TESTY — SPUSTIT PŘED KAŽDÝM VYDÁNÍM
       nesáhne. Když aplikace zrovna běží, test se ODMÍTNE spustit
       — zastavuje totiž to, co drží zámek aplikace, a to by byla
       tvoje běžící kopie. Nejdřív ji ukonči.
+
+  .venv\Scripts\python.exe tests\test_crash.py
+      shodí kopii sestaveného programu všemi možnými způsoby (z
+      dočasné složky, s vlastním nastavením i logem) a ověří, že
+      každý pád je v jejím logu právě jednou. Potřebuje sestavení
+      z installer\build_installer.ps1; u hodin se vždy na pár
+      sekund objeví druhá ikona. Pád pod Pythonem zanechá záznam
+      v protokolu událostí Windows a může zanechat hlášení
+      v C:\ProgramData\Microsoft\Windows\WER.
 
   .venv\Scripts\python.exe tests\preview.py
       vykreslí okno do PNG do složky _output\ — a pak se na to

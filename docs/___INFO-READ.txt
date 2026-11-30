@@ -470,6 +470,28 @@ Look at "Status" in the window first, then at keep_alive.log
   The pulse is audible, or it crackles
       See section 6.
 
+  The app crashed (the icon vanished)
+      The log says so - right away when Python could still catch
+      the error, otherwise at the next start:
+        "Unhandled error (main / window / thread ...): ..."
+            an error nothing else caught, with where it happened.
+            "window" means only one action in the window failed;
+            the app carries on, and the window says so too.
+        "The previous run crashed below Python; ..."
+            the stack the crashed run left behind (crash-trace.txt).
+        "Windows recorded a crash of this program at ..."
+            the record Windows keeps of every crash (last 14 days),
+            copied into the log once.
+      Only file names get into the log, no folders. If it keeps
+      happening, report it on the project page with these lines.
+      A restart, a sign-out or a shutdown of Windows is no crash:
+      then the log simply has a "Start." with no "Ended." before it.
+
+  "The crash record could not be set up ..."
+      crash-trace.txt in the data folder cannot be written. The app
+      runs normally; only a crash below Python would leave no trace
+      of its own (Windows still records it).
+
   The icon is not there
       It will be hidden under the arrow for hidden icons at the
       bottom right.
@@ -526,6 +548,9 @@ DATA FOLDER
       config.json          your settings
       keep_alive.log       event log, always in English (at 2 MB
                            it is moved aside as keep_alive.log.1)
+      crash-trace.txt      empty while all is well; after a crash
+                           below Python the next start copies it
+                           into the log and empties it
 
 IN THE PROJECT FOLDER (source)
 
@@ -544,6 +569,7 @@ IN THE PROJECT FOLDER (source)
   tests\test_logic.py         checks with no sound and no window
   tests\test_window.py        window checks
   tests\test_installer.py     the whole install/uninstall cycle
+  tests\test_crash.py         every way the built app can crash
   tests\preview.py            renders the window to PNG
   docs\                       these manuals
   start.bat                   starts the app
@@ -566,6 +592,11 @@ COMMAND LINE SWITCHES
   start.bat --quit-after N    quit on its own after N seconds
                               (for the tests)
   start.bat --no-dialog       never show a message box (tests)
+  --crash main|tk|thread|native|none
+                              crash on purpose (tests\test_crash.py);
+                              only together with --no-dialog and
+                              --quit-after, and then it starts even
+                              next to a running copy
 
 THE MEASURING RIG
 
@@ -608,6 +639,15 @@ TESTS - RUN BEFORE EVERY RELEASE
       REFUSES to run while the app is up - it stops whatever holds
       the app's lock, and that would be your own copy. Quit it
       first.
+
+  .venv\Scripts\python.exe tests\test_crash.py
+      crashes a copy of the built program each possible way (from
+      a temp folder, with its own settings and log) and checks
+      that every crash is in its log exactly once. Needs the build
+      from installer\build_installer.ps1; a second tray icon shows
+      up for a few seconds at a time. The native crash leaves a
+      record in the Windows event log and may leave a crash report
+      in C:\ProgramData\Microsoft\Windows\WER.
 
   .venv\Scripts\python.exe tests\preview.py
       renders the window to PNG into _output\ - then look at it

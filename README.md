@@ -94,7 +94,10 @@ An icon next to the clock, and a settings window behind it.
   because rotation keeps two files of two. There is no switch for it, because
   it is the only record of what the app did in the moments nobody can
   reproduce — a sleep, an unplugged dock, a mute. `"log": false` in
-  `config.json` still turns it off.
+  `config.json` still turns it off. A crash ends up there too: an error
+  nothing caught is written with where it happened, and a crash below Python
+  (a driver, the audio library) is copied in at the next start — from the
+  trace the crashed run left behind and from the record Windows keeps of it.
 - **Pause for a while** — for when you need real silence, recording audio, say.
   It switches itself back on afterwards.
 - **Czech / English**, switched live by the two flags in the top right corner.
@@ -182,6 +185,7 @@ Before any release:
 .venv\Scripts\python.exe tests\test_logic.py     the pulse, devices, texts, settings file
 .venv\Scripts\python.exe tests\test_window.py    branches normal use never reaches
 .venv\Scripts\python.exe tests\test_installer.py the whole install/uninstall cycle
+.venv\Scripts\python.exe tests\test_crash.py     crashes a copy of the build every way, checks its log
 .venv\Scripts\python.exe tests\preview.py        renders the window to PNG - then look at it
 .venv\Scripts\python.exe tests\preview.py --installer    the same for the setup windows
 ```

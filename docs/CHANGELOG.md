@@ -12,6 +12,8 @@ Earlier versions are described in the notes of each
 - A crash below Python (a driver, the audio library) is reported at the next
   start: the stack the crashed run left in `crash-trace.txt`, and the record
   Windows keeps of the crash (last 14 days), each copied into the log once.
+- Crash lines mask the user's profile folder and Windows account id. A trace
+  the log could not take is kept aside as `crash-trace.1.txt`.
 - Developers: `tests\test_crash.py` crashes a copy of the build every possible
   way and checks its log; `--crash` (only together with `--no-dialog` and
   `--quit-after`) is the switch it uses.

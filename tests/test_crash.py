@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -106,11 +107,16 @@ def windows_has_record(exe, wait=40):
              "EventData[Data[@Name='AppName']='DaKeepSpeakersAlive.exe']]")
     until = time.monotonic() + wait
     while time.monotonic() < until:
-        done = subprocess.run(["wevtutil", "qe", "Application", "/q:" + query,
-                               "/f:xml", "/rd:true", "/c:20", "/uni:true"],
-                              capture_output=True, creationflags=0x08000000)
-        if done.returncode == 0 and str(exe) in done.stdout.decode("utf-16",
-                                                                   "replace"):
+        try:
+            done = subprocess.run(["wevtutil", "qe", "Application",
+                                   "/q:" + query, "/f:xml", "/rd:true",
+                                   "/c:20", "/uni:true"], capture_output=True,
+                                  timeout=20, creationflags=0x08000000)
+        except subprocess.TimeoutExpired:
+            continue
+        # The path as it stands in XML (& and < escaped).
+        if done.returncode == 0 and xml_escape(str(exe)) in \
+                done.stdout.decode("utf-16", "replace"):
             return True
         time.sleep(1)
     return False
@@ -124,8 +130,17 @@ def main():
         return 2
 
     real_log = Path(os.environ["APPDATA"]) / APP / "keep_alive.log"
-    real_before = (real_log.read_text(encoding="utf-8", errors="replace")
-                   .count("Test run (--crash") if real_log.exists() else 0)
+
+    def real_marks():
+        """Lines only a test copy writes, counted in the installed app's log."""
+        if not real_log.exists():
+            return 0
+        text = real_log.read_text(encoding="utf-8", errors="replace")
+        return sum(text.count(mark) for mark in
+                   ("Test run (--crash", "Unhandled error",
+                    "crashed below Python", "Windows recorded a crash"))
+
+    real_before = real_marks()
 
     # A new folder every run: Windows keeps the crash records of earlier runs,
     # and a record of THIS path is what the app is supposed to report.
@@ -151,9 +166,32 @@ def main():
 
         print("an unknown --crash value is ignored")
         code = run(exe, env, "--crash", "bogus", *test, "3")
+        text = written()
         check("it ends normally", code == 0, code)
-        check("and crashes nothing", "Test run" not in written()
-              and "Unhandled error" not in written(), written())
+        check("and crashes nothing", "Test run" not in text
+              and "Unhandled error" not in text, text)
+        # The normal way, really: either it ran (Start ... Ended) or it met
+        # the single-instance check, which test mode skips - so either line
+        # proves the value did not switch test mode on.
+        check("it went the normal way (single-instance check or a full run)",
+              "already running" in text
+              or (text.count("Start.") == 1 and "Ended." in text), text)
+
+        print("two test copies on one data folder")
+        first = subprocess.Popen([str(exe), "--crash", "none", *test, "8"],
+                                 env=env)
+        try:
+            time.sleep(3)
+            code = run(exe, env, "--crash", "none", *test, "3")
+            check("the second one is refused (exit 3)", code == 3, code)
+            first.wait(timeout=40)
+        finally:
+            if first.poll() is None:
+                first.kill()
+                first.wait(timeout=10)
+        check("and leaves the first one's log alone",
+              written().count("Test run (--crash none)") == 1,
+              written().count("Test run (--crash none)"))
 
         print("native: the process dies below Python")
         code = run(exe, env, "--crash", "native", *test, "5")
@@ -211,8 +249,7 @@ def main():
               "\\Users\\" not in text and str(work) not in text,
               [l for l in text.splitlines() if "Users" in l][:3])
 
-        real_after = (real_log.read_text(encoding="utf-8", errors="replace")
-                      .count("Test run (--crash") if real_log.exists() else 0)
+        real_after = real_marks()
         check("the real log of the installed app was not written into",
               real_after == real_before, real_after - real_before)
     finally:

@@ -97,7 +97,8 @@ An icon next to the clock, and a settings window behind it.
   `config.json` still turns it off. A crash ends up there too: an error
   nothing caught is written with where it happened, and a crash below Python
   (a driver, the audio library) is copied in at the next start — from the
-  trace the crashed run left behind and from the record Windows keeps of it.
+  trace the crashed run left behind and, in the installed app, from the record
+  Windows keeps of it. Your profile folder and account id are masked.
 - **Pause for a while** — for when you need real silence, recording audio, say.
   It switches itself back on afterwards.
 - **Czech / English**, switched live by the two flags in the top right corner.

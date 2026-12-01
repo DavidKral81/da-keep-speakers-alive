@@ -2335,6 +2335,35 @@ def test_windows_crash_records_reach_the_log():
             previous.write_bytes(was_previous)
 
 
+def test_one_copy_per_data_folder():
+    """Two copies must never share one data folder (log, settings, trace).
+
+    The single-instance lock is skipped in test mode (--crash), so a test copy
+    can run next to the installed app - but only with a data folder of its
+    own: on the same one it would empty the running copy's crash trace.
+    """
+    print("one copy per data folder")
+    import tempfile
+    if not hasattr(K, "data_folder_in_use"):
+        check("the app locks its data folder", False, "no data_folder_in_use")
+        return
+    one = Path(tempfile.mkdtemp())
+    two = Path(tempfile.mkdtemp())
+    try:
+        check("a free data folder is not in use",
+              K.data_folder_in_use(one) is False)
+        check("a folder already held is in use",
+              K.data_folder_in_use(one) is True)
+        check("the same folder written differently is still the same",
+              K.data_folder_in_use(Path(str(one).upper())) is True)
+        check("another folder is free all the same",
+              K.data_folder_in_use(two) is False)
+    finally:
+        K.release_data_folders()
+        one.rmdir()
+        two.rmdir()
+
+
 def test_config_template():
     print("config.default.json")
     template = K.read_json(Path(K.HERE) / "config.default.json")
@@ -2612,6 +2641,7 @@ def main():
                  test_unhandled_errors_reach_the_log,
                  test_a_hard_crash_is_reported_by_the_next_start,
                  test_windows_crash_records_reach_the_log,
+                 test_one_copy_per_data_folder,
                  test_config_template,
                  test_texts):
         test()

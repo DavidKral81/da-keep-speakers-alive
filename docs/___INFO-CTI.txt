@@ -471,8 +471,10 @@ keep_alive.log (kde leží, je v oddílu 10). Log je vždy anglicky.
         „Windows recorded a crash of this program at ...“
             záznam, který si Windows vedou o každém pádu
             (posledních 14 dní), opsaný do logu jednou.
-      Do logu jdou jen názvy souborů, žádné složky. Když se to
-      opakuje, nahlas to na stránce projektu i s těmito řádky.
+      Log cesty k souborům zkracuje a složku profilu i identifikátor
+      účtu Windows maskuje. Když se to opakuje, nahlas to na stránce
+      projektu i s těmito řádky — předtím si je přečti.
+      Záznam Windows čte jen nainstalovaná aplikace.
       Restart, odhlášení ani vypnutí Windows pád není: log pak jen
       má „Start.“ bez „Ended.“ před ním.
 
@@ -536,6 +538,8 @@ DATOVÁ SLOŽKA
       crash-trace.txt      když je vše v pořádku, je prázdný; po
                            pádu pod Pythonem ho další spuštění
                            opíše do logu a vyprázdní
+      crash-trace.1.txt    jen když log ten opis nepřijal: stopa
+                           odložená stranou
 
 VE SLOŽCE PROJEKTU (zdrojový kód)
 

@@ -482,8 +482,10 @@ Look at "Status" in the window first, then at keep_alive.log
         "Windows recorded a crash of this program at ..."
             the record Windows keeps of every crash (last 14 days),
             copied into the log once.
-      Only file names get into the log, no folders. If it keeps
-      happening, report it on the project page with these lines.
+      The log shortens file paths and masks your profile folder
+      and Windows account id. If it keeps happening, report it on
+      the project page with these lines - read them through first.
+      The record Windows keeps is read by the installed app only.
       A restart, a sign-out or a shutdown of Windows is no crash:
       then the log simply has a "Start." with no "Ended." before it.
 
@@ -551,6 +553,8 @@ DATA FOLDER
       crash-trace.txt      empty while all is well; after a crash
                            below Python the next start copies it
                            into the log and empties it
+      crash-trace.1.txt    only when the log could not take that
+                           copy: the trace kept aside
 
 IN THE PROJECT FOLDER (source)
 

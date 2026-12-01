@@ -26,6 +26,7 @@ the session, so "works while the screen is locked" is satisfied anyway.
 
 import ctypes
 import faulthandler
+import hashlib
 import json
 import math
 import os
@@ -2249,6 +2250,45 @@ def already_running():
     return k32.GetLastError() == ERROR_ALREADY_EXISTS
 
 
+_data_mutexes = {}       # mutex name -> handle, held for the process's life
+
+
+def data_folder_in_use(folder=None):
+    """True when another copy already uses this data folder, False when this
+    process holds it now, None when Windows would not say.
+
+    A second lock beside the single-instance one: test mode (--crash) skips
+    that one to run next to the installed app, and must then still never
+    share its log and crash trace. Named after the folder, so a copy with a
+    data folder of its own is free to run. A different name from the
+    single-instance mutex on purpose - the installer looks for that one.
+    """
+    folder = Path(folder or DATA)
+    key = os.path.normcase(os.path.abspath(str(folder)))
+    name = ("DaKeepSpeakersAlive_data_"
+            + hashlib.sha256(key.encode("utf-8")).hexdigest()[:32])
+    k32 = ctypes.windll.kernel32
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CreateMutexW.argtypes = [wintypes.LPCVOID, wintypes.BOOL,
+                                 wintypes.LPCWSTR]
+    handle = k32.CreateMutexW(None, False, name)
+    already = k32.GetLastError() == ERROR_ALREADY_EXISTS
+    if not handle:
+        return None
+    if already or name in _data_mutexes:
+        k32.CloseHandle(wintypes.HANDLE(handle))
+        return True
+    _data_mutexes[name] = handle
+    return False
+
+
+def release_data_folders():
+    """Let go of every data folder held - for the tests only."""
+    for handle in _data_mutexes.values():
+        ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
+    _data_mutexes.clear()
+
+
 # ---------------------------------------------------------------- labels
 
 def minutes_label(minutes, key_one, key_few, key_many):
@@ -3557,14 +3597,20 @@ def main():
             user32.MessageBoxW(0, tx("msg_already_running"), APP_NAME, 0x40)
         return 0
 
+    in_use = data_folder_in_use()
+    if CRASH and in_use is not False:
+        # Not a word into that log: it belongs to the copy already running
+        # (most likely the installed app), and a test leaves it alone.
+        print(f"--crash refused: the data folder {DATA} is in use.")
+        return 3
+    if in_use:
+        log("Another copy is using this data folder - not starting.")
+        return 0
+
     log("=" * 50)
     log(f"Start. Every {CFG['interval_s']} s: {CFG['freq_hz']} Hz, "
         f"{CFG['amp_percent']} %, {CFG['duration_s']} s.")
     start_crash_trace()
-    if getattr(sys, "frozen", False):
-        # Run from the sources, the program Windows records is pythonw.exe
-        # of the .venv, shared with tools\tune.py - its crashes are not ours.
-        report_windows_crashes()
 
     root = tk.Tk()
     install_crash_hooks(root)
@@ -3574,6 +3620,14 @@ def main():
     settings.tray = tray
     tray.start()
     ENGINE.start()
+    if getattr(sys, "frozen", False):
+        # Run from the sources, the program Windows records is pythonw.exe
+        # of the .venv, shared with tools\tune.py - its crashes are not ours.
+        # In a thread of its own, after the icon and the engine: the two
+        # system tools have 20 s each, and a slow answer must not hold up
+        # the first pulse.
+        threading.Thread(target=report_windows_crashes, name="crash-records",
+                         daemon=True).start()
     root.after(500, watch, root, tray)
     if SHOW_AT_START:
         root.after(200, settings.open)

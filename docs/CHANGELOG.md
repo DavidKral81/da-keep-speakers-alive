@@ -14,6 +14,9 @@ Earlier versions are described in the notes of each
   Windows keeps of the crash (last 14 days), each copied into the log once.
 - Crash lines mask the user's profile folder and Windows account id. A trace
   the log could not take is kept aside as `crash-trace.1.txt`.
+- At most 20 different unhandled errors are written per run, each block whole
+  even when several threads fail at once. A test copy started with `--crash`
+  sends no pulse on request and leaves the logon task alone.
 - Developers: `tests\test_crash.py` crashes a copy of the build every possible
   way and checks its log; `--crash` (only together with `--no-dialog` and
   `--quit-after`) is the switch it uses.

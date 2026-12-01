@@ -152,6 +152,7 @@ def read_json(path):
 
 
 PROBLEMS = []
+_PROBLEMS_LOCK = threading.Lock()
 
 
 def forget_problem(key):
@@ -165,7 +166,8 @@ def forget_problem(key):
     cannot be written): those stay until the app is restarted, because the
     condition does too.
     """
-    PROBLEMS[:] = [(k, a) for k, a in PROBLEMS if k != key]
+    with _PROBLEMS_LOCK:
+        PROBLEMS[:] = [(k, a) for k, a in PROBLEMS if k != key]
 
 
 def problem(key, **args):
@@ -181,8 +183,11 @@ def problem(key, **args):
     already glued together cannot be taken apart again. Each problem is kept
     once - a log that cannot be written would otherwise say so on every line.
     """
-    if (key, args) not in PROBLEMS:
-        PROBLEMS.append((key, args))
+    # Under a lock: the crash hooks add from any thread, and forget_problem()
+    # rewrites the whole list - unlocked, an addition in between was lost.
+    with _PROBLEMS_LOCK:
+        if (key, args) not in PROBLEMS:
+            PROBLEMS.append((key, args))
 
 
 def load_cfg():
@@ -250,9 +255,20 @@ if ("--crash" in sys.argv and NO_DIALOG
 LOG_MAX = 2_000_000      # 2 MB, then a new file is started
 
 
+# One writer at a time: the engine, the tray, the window and the crash hooks
+# all write, and a rotation in one thread must not split another's line - nor
+# a crash block (log_crash holds it for the whole block).
+_LOG_LOCK = threading.RLock()
+
+
 def log(msg):
     """Write one line. True when it really reached the file - the crash trace
     is emptied only once its copy in the log is known to be there."""
+    with _LOG_LOCK:
+        return _write_log(msg)
+
+
+def _write_log(msg):
     line = f"{datetime.now():%d.%m.%Y %H:%M:%S}  {msg}"
     print(line)
     if not CFG.get("log", True):
@@ -321,6 +337,7 @@ def _private(text):
 # real history out through the 2 MB rotation.
 _crashes_said = set()
 CRASH_FRAMES = 12        # the innermost frames are the ones that tell
+CRASH_ENTRIES = 20       # different errors written per run, at most
 
 
 def log_crash(where, kind, value, tb):
@@ -338,13 +355,24 @@ def log_crash(where, kind, value, tb):
     first = _private(f"Unhandled error ({where}): {kind.__name__}: {value}")
     last = (f"{frames[-1].filename}:{frames[-1].lineno}" if frames else "")
     signature = (first, last)
-    if signature in _crashes_said:
-        return
-    _crashes_said.add(signature)
-    log(first)
-    for frame in frames:
-        short = "/".join(Path(frame.filename).parts[-2:])
-        log(f"  at {short}:{frame.lineno} in {frame.name}")
+    # The whole block under the log's own lock: two threads failing at once
+    # must not interleave their frames, nor a rotation split a block.
+    with _LOG_LOCK:
+        if signature in _crashes_said:
+            return
+        if len(_crashes_said) >= CRASH_ENTRIES:
+            # An error whose text changes every time (a counter, a time in
+            # it) looks new on every call; past the cap it is said once.
+            if len(_crashes_said) == CRASH_ENTRIES:
+                _crashes_said.add(("cap", ""))
+                log(f"Unhandled errors are not written any more this run "
+                    f"(the first {CRASH_ENTRIES} are above).")
+            return
+        _crashes_said.add(signature)
+        log(first)
+        for frame in frames:
+            short = "/".join(Path(frame.filename).parts[-2:])
+            log(f"  at {short}:{frame.lineno} in {frame.name}")
 
 
 def _main_crashed(kind, value, tb):
@@ -2027,6 +2055,11 @@ class Engine(threading.Thread):
             self.wake.clear()
 
     def request_pulse(self):
+        if CRASH:
+            # A test copy (--crash) is live in the tray for a few seconds; a
+            # click there must not play anything on the user's speakers.
+            log("Test run: no pulse on request.")
+            return
         self.pulse_now = True
         self.wake.set()
 
@@ -2185,6 +2218,10 @@ def autostart_set(enable):
     they did not ask for.
     """
     global _autostart
+    if CRASH:
+        # The logon task belongs to the installed app, whatever copy asks.
+        log("Test run: Task Scheduler left alone.")
+        return False
     if enable:
         if _create_task():
             log("Start at logon enabled (scheduled task).")

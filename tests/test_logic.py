@@ -2335,6 +2335,89 @@ def test_windows_crash_records_reach_the_log():
             previous.write_bytes(was_previous)
 
 
+def test_crash_lines_cannot_flood_the_log():
+    """Errors whose text changes every time each look new: capped per run.
+    Blocks from several threads at once stay whole."""
+    print("crash lines cannot flood the log")
+    import threading
+    if not hasattr(K, "CRASH_ENTRIES"):
+        check("the app caps the unhandled errors it writes", False,
+              "no CRASH_ENTRIES")
+        return
+    was_log, was_said = K.CFG.get("log", True), set(K._crashes_said)
+
+    def raised(text):
+        def deeper():
+            raise RuntimeError(text)
+        try:
+            deeper()
+        except RuntimeError as caught:
+            return type(caught), caught, caught.__traceback__
+    try:
+        K.CFG["log"] = True
+        K._crashes_said.clear()
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        for n in range(K.CRASH_ENTRIES + 15):
+            K.log_crash("window", *raised(f"changing text {n}"))
+        text = K.LOG_PATH.read_text(encoding="utf-8")
+        check("no more than the cap, then one line that says so",
+              text.count("Unhandled error (") == K.CRASH_ENTRIES
+              and text.count("not written any more") == 1,
+              (text.count("Unhandled error ("), text.count("not written")))
+
+        # Twenty threads at once: every header must be followed by its own
+        # frames, never by another thread's header.
+        K._crashes_said.clear()
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        start = threading.Barrier(20)
+
+        def one(n):
+            start.wait()
+            K.log_crash(f"thread t{n}", *raised(f"together {n}"))
+        workers = [threading.Thread(target=one, args=(n,)) for n in range(20)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        lines = [l.split("  ", 1)[1] for l in
+                 K.LOG_PATH.read_text(encoding="utf-8").splitlines()]
+        broken = [i for i, l in enumerate(lines) if l.startswith("Unhandled")
+                  and not all(x.startswith("  at ") for x in lines[i + 1:i + 3])]
+        check("blocks written from several threads at once stay whole",
+              not broken and len(lines) == 60, (broken[:3], len(lines)))
+    finally:
+        K.CFG["log"] = was_log
+        K._crashes_said.clear()
+        K._crashes_said.update(was_said)
+
+
+def test_a_test_copy_cannot_pulse_or_touch_the_scheduler():
+    """In test mode (--crash) the copy's tray icon and window are live for a
+    few seconds; a click there must not pulse the speakers or change the
+    user's logon task."""
+    print("a test copy cannot pulse or touch the scheduler")
+    was_crash, was_quiet, was_dialog = K.CRASH, K._quiet, K.NO_DIALOG
+    asked = []
+    try:
+        K.CRASH = "none"
+        # No message box whatever happens: on code without the guard this
+        # check is supposed to fail, not to put a dialog in front of the user
+        # (it did once, 01.12.2026). Every command is recorded, none is run.
+        K.NO_DIALOG = True
+        K._quiet = lambda command: (asked.append(command), False)[1]
+        K.ENGINE.pulse_now = False
+        K.ENGINE.request_pulse()
+        check("a pulse asked for in test mode is not sent",
+              K.ENGINE.pulse_now is False)
+        K.autostart_set(True)
+        K.autostart_set(False)
+        check("and Task Scheduler is not touched", asked == [], asked)
+    finally:
+        K.CRASH, K._quiet, K.NO_DIALOG = was_crash, was_quiet, was_dialog
+        K.ENGINE.pulse_now = False
+        K.ENGINE.wake.clear()
+
+
 def test_one_copy_per_data_folder():
     """Two copies must never share one data folder (log, settings, trace).
 
@@ -2641,6 +2724,8 @@ def main():
                  test_unhandled_errors_reach_the_log,
                  test_a_hard_crash_is_reported_by_the_next_start,
                  test_windows_crash_records_reach_the_log,
+                 test_crash_lines_cannot_flood_the_log,
+                 test_a_test_copy_cannot_pulse_or_touch_the_scheduler,
                  test_one_copy_per_data_folder,
                  test_config_template,
                  test_texts):

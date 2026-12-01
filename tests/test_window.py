@@ -484,6 +484,33 @@ def main():
         step("a collision of two outputs shows in the window",
              a_collision_is_in_the_window)
 
+        def a_callback_error_shows_in_the_window():
+            """An error in a real Tk callback reaches the window, in the
+            window's language - through Tk's own error path, not a stand-in.
+            Tk alone would print it to sys.stderr, which the packaged build
+            does not have."""
+            saved_hooks = K.sys.excepthook, K.threading.excepthook
+            saved_report = root.report_callback_exception
+            saved_problems = list(K.PROBLEMS)
+            try:
+                K.PROBLEMS.clear()
+                K.install_crash_hooks(root)
+                root.after(0, lambda: 1 / 0)
+                root.update()
+                settings._refresh_status()
+                root.update()
+                expected = K.tx("warn_tk",
+                                error="ZeroDivisionError: division by zero")
+                assert expected in settings.problem_label["text"], \
+                    settings.problem_label["text"]
+            finally:
+                K.sys.excepthook, K.threading.excepthook = saved_hooks
+                root.report_callback_exception = saved_report
+                K.PROBLEMS[:] = saved_problems
+                settings._refresh_status()
+        step("an error in a window callback shows in the window",
+             a_callback_error_shows_in_the_window)
+
         def every_link_leads_somewhere():
             """All four links at the foot, and each one really opens something.
 

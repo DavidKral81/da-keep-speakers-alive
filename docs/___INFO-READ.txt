@@ -245,8 +245,9 @@ LINKS AT THE FOOT OF THE WINDOW
     the page only when you click the link.
 
 At the very bottom: a "Quit application"
-button. If a pulse is just going out, the app lets it finish and
-quits after it, usually within three seconds.
+button. If a pulse is just going out, the app lets it finish on
+the speaker it is playing on (a few seconds), skips any other
+selected ones and quits.
 
 
 

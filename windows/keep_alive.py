@@ -703,9 +703,17 @@ def _hostapi_index():
     return None
 
 
-# The list as the window last got it, and which output was the default - see
-# outputs_for_window(). Replaced whole, never changed in place.
+# The list as it was last read, by whoever read it, and which output was the
+# default - see outputs_for_window(). Replaced whole, never changed in place.
 _last_outputs = ([], None)
+
+
+def read_outputs():
+    """outputs(), remembered for a window that opens during a pulse."""
+    global _last_outputs
+    with AUDIO_LOCK:
+        _last_outputs = (outputs(), default_output())
+        return _last_outputs[0]
 
 
 def outputs_for_window():
@@ -716,10 +724,9 @@ def outputs_for_window():
     waiting for that lock is a window that does not respond. So it waits a
     moment only, and then goes by the list as it was last read.
     """
-    global _last_outputs
     if AUDIO_LOCK.acquire(timeout=0.2):
         try:
-            _last_outputs = (outputs(), default_output())
+            read_outputs()
         finally:
             AUDIO_LOCK.release()
     return _last_outputs
@@ -759,9 +766,7 @@ def default_output():
     Under the lock for the same reason as outputs(): the window asks from the
     Tk thread while the engine may be between _terminate() and _initialize(),
     and asking a half-restarted PortAudio is how a process dies without a
-    message. This was already true before, but the scan for newly plugged-in
-    devices restarts PortAudio every SCAN_S rather than once a pulse, so the
-    window now meets that window of time far more often.
+    message.
     """
     with AUDIO_LOCK:
         api = _hostapi_index()
@@ -1131,6 +1136,9 @@ def _default_endpoint():
         _release(enumerator)
 
 
+_layout_trouble = None              # so one fault is not logged every scan
+
+
 def audio_layout():
     """(names of the active outputs, name of the default one) straight from
     Windows, or None when it would not say.
@@ -1141,16 +1149,22 @@ def audio_layout():
     whole process with a stack overflow inside the audio library. Asking
     Windows restarts nothing.
     """
+    global _layout_trouble
     answer = endpoint_state()
     if answer is None:
-        return None
+        return None                 # it says so in the log itself
     started = _ole32.CoInitializeEx(None, _COINIT_MULTITHREADED)
     try:
-        return frozenset(answer[2]), _default_endpoint()
-    except OSError:
-        # Not said in the log: None sends the engine back to re-reading the
-        # list every time, which finds the same things out the long way, and
-        # endpoint_state() above reports a Core Audio that stopped answering.
+        layout = frozenset(answer[2]), _default_endpoint()
+        _layout_trouble = None
+        return layout
+    except OSError as error:
+        # The engine then re-reads the list every time, as it used to: that
+        # finds the same things out, only the long way.
+        if str(error) != _layout_trouble:
+            _layout_trouble = str(error)
+            log("Windows does not say which output is the default one, so the "
+                f"device list is re-read every {Engine.SCAN_S} s: {error}")
         return None
     finally:
         if started in (_S_OK, _S_FALSE):
@@ -1544,9 +1558,10 @@ class Engine(threading.Thread):
     # different set of outputs, so most scans cost the reading alone.
     SCAN_S = 10
 
-    # How long quitting waits for the pulse that is going out. Longer than the
-    # longest pulse on one output; the outputs after it are skipped.
-    QUIT_WAIT_S = 6
+    # How long quitting waits for the pulse that is going out. One output takes
+    # up to 4 s, and right after a wake-up opening it alone took another 5; the
+    # outputs after it are skipped. The window and the icon are gone by then.
+    QUIT_WAIT_S = 10
 
     def __init__(self):
         super().__init__(daemon=True)
@@ -1740,7 +1755,7 @@ class Engine(threading.Thread):
 
     def _send(self, reason):
         refresh_devices()
-        chosen, missing = targets()
+        chosen, missing = targets(read_outputs())
         # The list has just been read, so the watch for newly plugged-in
         # devices starts again from here. Without this, a device that arrived
         # between two scans and got THIS pulse would still look new at the
@@ -2004,7 +2019,7 @@ class Engine(threading.Thread):
         if layout is None or self.seen is None or layout != self.layout:
             with AUDIO_LOCK:
                 worked = refresh_devices()
-                devices = outputs()
+                devices = read_outputs()
                 here = {_key(device["name"]) for device in targets(devices)[0]}
             # Taken as settled only when both sides list the same outputs. A
             # device Windows already knows and PortAudio does not yet - or the
@@ -3921,8 +3936,14 @@ def main():
     settings = Settings(root)
     tray = TrayIcon(root, settings)
     settings.tray = tray
-    outputs_for_window()        # so the window has a list even if the first
-    tray.start()                # pulse gets stuck opening its output
+    try:
+        # So the window has a list even if the first pulse gets stuck opening
+        # its output.
+        outputs_for_window()
+    except Exception as error:
+        # No reason not to start: the engine asks again and reports it.
+        log(f"The list of outputs could not be read yet: {error}")
+    tray.start()
     threading.Thread(target=watch_session_end, name="session-end",
                      daemon=True).start()
     ENGINE.start()
@@ -3960,7 +3981,7 @@ def main():
     # while the audio library is in use by another thread can crash on the way.
     ENGINE.join(ENGINE.QUIT_WAIT_S)
     if ENGINE.is_alive():
-        say_ended("Ended without waiting for an output that would not open.")
+        say_ended("Ended without waiting for a pulse that would not finish.")
         # No clean-up on purpose: it would restart the library under the
         # thread that is still stuck inside it.
         os._exit(0)

@@ -78,6 +78,13 @@ sys.path.insert(0, sys.argv.pop(1))
 takes, waits = float(sys.argv.pop(1)), float(sys.argv.pop(1))
 import keep_alive as K
 K.already_running = lambda: False
+real_outputs, refused = K.outputs, []
+def outputs():
+    if not refused:
+        refused.append(1)
+        raise OSError("pretended: no sound system yet")
+    return real_outputs()
+K.outputs = outputs
 K.refresh_devices = lambda: True
 K.targets = lambda devices=None: ([{"name": "Pretended", "index": 0,
                                     "samplerate": 48000, "channels": 2}], [])
@@ -99,7 +106,11 @@ sys.exit(K.main())
 
 
 def quitting_during_a_pulse():
-    """Both runs at once: a pulse that ends in time, and one that never does."""
+    """Both runs at once: a pulse that ends in time, and one that never does.
+
+    Both also start while the list of outputs cannot be read yet, which must
+    not keep the app from starting.
+    """
     runs = []
     try:
         for name, takes, waits in (("ends", 5, 0), ("stuck", 60, 1)):
@@ -126,6 +137,8 @@ def quitting_during_a_pulse():
                  (folder / "errors.txt").read_text(encoding="utf-8",
                                                    errors="replace")])
         for name, lines in logs.items():
+            assert any("could not be read yet" in line for line in lines), \
+                (name, lines)
             assert any("play begins" in line for line in lines), (name, lines)
             assert sum("Ended" in line for line in lines) == 1, (name, lines)
         ends, stuck = logs["ends"], logs["stuck"]

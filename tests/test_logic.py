@@ -1697,7 +1697,7 @@ def test_the_list_is_re_read_only_when_it_changes():
              "playing_span")
     saved = {name: getattr(engine, name) for name in names}
     saved_k = (K.refresh_devices, K.outputs, K.targets, K.endpoint_state,
-               K.audio_layout, K.play)
+               K.audio_layout, K.play, K._last_outputs)
     saved_cfg = dict(K.CFG)
     in_windows, in_library, default = ["Desk", "Monitor"], [], ["Desk"]
     in_library[:] = in_windows
@@ -1748,10 +1748,22 @@ def test_the_list_is_re_read_only_when_it_changes():
         got = scan()
         check("after which it is quiet again", got == (0, None), got)
 
+        # The window may open during a pulse and then goes by the last list,
+        # so that has to be the engine's own, not the one from the start.
+        def for_the_window():
+            with held_lock():
+                return [d["name"] for d in K.outputs_for_window()[0]]
+        got = for_the_window()
+        check("a window opened during a pulse knows what the scan found",
+              got == ["Desk", "Monitor", "Dock"], got)
+
         # Away while a pulse goes out, back before the next scan: Windows then
         # reports exactly the outputs it reported at the scan before.
         in_library.remove("Dock")
         engine.send(" (test)")
+        got = for_the_window()
+        check("and what the pulse itself found", got == ["Desk", "Monitor"],
+              got)
         in_library.append("Dock")
         got = scan()
         check("one that was missing from a pulse still counts as arriving",
@@ -1763,7 +1775,7 @@ def test_the_list_is_re_read_only_when_it_changes():
               got == [1, 1], got)
     finally:
         (K.refresh_devices, K.outputs, K.targets, K.endpoint_state,
-         K.audio_layout, K.play) = saved_k
+         K.audio_layout, K.play, K._last_outputs) = saved_k
         for name, value in saved.items():
             setattr(engine, name, value)
         K.CFG.clear()
@@ -1772,6 +1784,8 @@ def test_the_list_is_re_read_only_when_it_changes():
     # The real two lists. If they never matched on this machine, everything
     # above would be true and the restarts would go on all the same.
     layout = K.audio_layout()
+    check("Windows names the outputs whenever Core Audio answers at all",
+          layout is not None or K.endpoint_state() is None, layout)
     if layout is not None:
         K.refresh_devices()
         listed = {K._plain(d["name"]) for d in K.outputs()}
@@ -1782,6 +1796,30 @@ def test_the_list_is_re_read_only_when_it_changes():
                 if d["index"] == index]
         check("and agree on the default one",
               ours == ([layout[1]] if layout[1] else []), (ours, layout[1]))
+
+
+def test_windows_not_naming_the_default_output_is_said_once():
+    print("Windows not naming the default output is logged, and once")
+    saved = (K._default_endpoint, K.endpoint_state, K.log)
+    lines, faults = [], ["first fault"]
+
+    def refuses():
+        raise OSError(faults[0])
+    try:
+        K.log, K._default_endpoint = lines.append, refuses
+        K.endpoint_state = lambda: (set(), set(), {"desk": 1.0})
+        got = [K.audio_layout() for _ in range(3)]
+        check("it counts as no answer", got == [None] * 3, got)
+        check("the log says so once", len(lines) == 1
+              and "first fault" in lines[0], lines)
+        faults[0] = "second fault"
+        K.audio_layout()
+        check("another fault gets a line of its own", len(lines) == 2, lines)
+        K._default_endpoint = lambda: "desk"
+        check("and an answer is an answer again",
+              K.audio_layout() == (frozenset({"desk"}), "desk"))
+    finally:
+        K._default_endpoint, K.endpoint_state, K.log = saved
 
 
 def test_the_window_does_not_wait_for_a_pulse():
@@ -3141,6 +3179,7 @@ def main():
                  test_the_engine_loop_does_its_job,
                  test_a_speaker_plugged_in_gets_the_pulse_at_once,
                  test_the_list_is_re_read_only_when_it_changes,
+                 test_windows_not_naming_the_default_output_is_said_once,
                  test_the_window_does_not_wait_for_a_pulse,
                  test_a_pulse_to_several_outputs,
                  test_the_end_of_the_session_is_logged,

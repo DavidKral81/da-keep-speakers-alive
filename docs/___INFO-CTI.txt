@@ -238,8 +238,8 @@ ODKAZY DOLE V OKNĚ
     prohlížeč, až když na odkaz klikneš.
 
 Úplně dole je tlačítko "Ukončit aplikaci". Když zrovna odchází
-impulz, aplikace ho nechá doznít a skončí až po něm, obvykle do
-tří sekund.
+impulz, aplikace ho nechá na právě hrajícím reproduktoru doznít
+(pár sekund), další vybrané už vynechá a skončí.
 
 
 

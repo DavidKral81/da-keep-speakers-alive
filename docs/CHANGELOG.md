@@ -27,7 +27,8 @@ Earlier versions are described in the notes of each
   around the pulse it had become about 18 s.
 - The window no longer freezes while an output takes long to open: it shows
   the last known list, and reloading the list waits for the pulse to end.
-- Quitting lets a pulse that is going out finish instead of cutting it off.
+- Quitting lets a pulse finish on the output it is playing on instead of
+  cutting it off; other selected outputs are skipped.
 - With several speakers selected, reloading the list in the middle of a pulse
   can no longer send the rest of it to a different output.
 - Signing out of Windows and shutting it down are written into the log as the

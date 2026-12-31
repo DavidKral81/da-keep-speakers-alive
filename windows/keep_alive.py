@@ -11,8 +11,8 @@ How it works:
 Why a short PULSE and not a permanent tone (what SoundKeeper and SpeakerAwake
 do): this machine sleeps in Modern Standby (S0), where a permanently open
 audio stream can keep the system out of its low power state. A 0.4 s burst
-every three minutes, with a second of silence on either side of it, is the
-smallest intervention that does the job without a click.
+every three minutes, with a second of silence on either side of it so that it
+does not click, leaves the output alone for the rest of the time.
 
 Why a running process and not a scheduled task every three minutes: 480 starts
 of the interpreter a day, and Task Scheduler is exactly the place where

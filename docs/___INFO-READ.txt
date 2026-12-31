@@ -341,8 +341,8 @@ THREE THINGS WORTH KNOWING
 
   A second of silence goes out before the pulse and after it. A
   pulse right at the start or the end of its audio stream can
-  click even though its own edges are soft. Sending one therefore
-  takes about 2.5 s in all.
+  click even though its own edges are soft. Sending a 0.4 s pulse
+  therefore takes about 2.5 s for each output you picked.
 
   A pulse shorter than two full waves is not a tone but a DC step,
   which the speaker's coupling capacitor eats. The window warns you

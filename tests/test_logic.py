@@ -146,12 +146,17 @@ def test_silence_around_the_pulse():
     saved_stream, saved_play = K.sd.OutputStream, K.play
     saved_targets, saved_state = K.targets, K.endpoint_state
     saved_sd_play, saved_cfg = tune.sd.play, dict(K.CFG)
-    saved_engine = (engine.gains, list(engine.error_items), engine.retries,
-                    engine.seen, engine.muted, engine.playing_span)
+    saved_tune = (tune.resolve_device, tune.device_output_setup)
+    saved_engine = {name: getattr(engine, name) for name in (
+        "gains", "error_items", "retries", "seen", "muted", "playing_span",
+        "playing_from", "last_at", "last_wall", "count", "scanned_at",
+        "partly")}
     try:
         K.sd.OutputStream = Stream
         K.play(device, wave)
-        check("one pulse is one stream", len(streams) == 1, len(streams))
+        check("one pulse is one stream and one write",
+              len(streams) == 1 and len(streams[0].blocks) == 1,
+              [len(one.blocks) for one in streams])
         data = np.concatenate(streams[0].blocks)
         before, after = edges(data)
         check("a second of silence goes out before the pulse",
@@ -195,14 +200,25 @@ def test_silence_around_the_pulse():
         tune.play(wave, samplerate, 0, 2)
         check("and leaves the countable beeps alone",
               len(sent[0]) == len(wave), len(sent[0]))
+        # Through the commands themselves: that is where the silence is asked
+        # for, and forgetting it there would measure the bare pulse again.
+        tune.resolve_device = lambda spec: 0
+        tune.device_output_setup = lambda index: (samplerate, 2, "Speakers")
+        for command in (["--tone"], ["--keepalive", "--minutes", "0.000001"]):
+            sent.clear()
+            tune.main(command)
+            check(f"{command[0]} sends the silence too",
+                  len(sent) == 1 and len(sent[0]) == len(data),
+                  [len(one) for one in sent])
     finally:
         K.sd.OutputStream, K.play = saved_stream, saved_play
         K.targets, K.endpoint_state = saved_targets, saved_state
         tune.sd.play = saved_sd_play
         K.CFG.clear()
         K.CFG.update(saved_cfg)
-        (engine.gains, engine.error_items, engine.retries, engine.seen,
-         engine.muted, engine.playing_span) = saved_engine
+        tune.resolve_device, tune.device_output_setup = saved_tune
+        for name, value in saved_engine.items():
+            setattr(engine, name, value)
 
 
 # ------------------------------------------------------------ pulse bar

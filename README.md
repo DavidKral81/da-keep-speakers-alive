@@ -28,8 +28,8 @@ use it. This project exists because of two things it does not do:
 The **burst instead of a continuous tone** is the deliberate part. Modern
 Standby (the sleep mode of every current Windows laptop) keeps the machine
 partly awake while an audio stream is open, so a program that holds one open
-all day is not free. Here the stream is open for some 2.5 seconds out of every
-180 — the smallest thing that still does the job.
+all day is not free. Here the stream is open for some 2.5 seconds per output out
+of every 180.
 
 **Picking the output matters** as soon as a machine has more than one — and a
 laptop on a dock, with a monitor and a USB audio interface attached, easily has

@@ -180,8 +180,18 @@ def make_pulse(freq: float, amp_percent: float, duration: float,
 # full measurement.
 BUFFER_S = 0.1
 
+# Silence around every keep-alive pulse, the same as keep_alive.QUIET_S - a
+# pulse at the very edge of its stream clicks. test_logic.py compares what the
+# two send.
+QUIET_S = 1.0
 
-def play(mono: np.ndarray, samplerate: int, device: int, channels: int) -> None:
+
+def play(mono: np.ndarray, samplerate: int, device: int, channels: int,
+         quiet: float = 0.0) -> None:
+    """Play one burst. `quiet` is for the keep-alive pulse only: between the
+    beeps of --check it would change what is being counted."""
+    if quiet:
+        mono = np.pad(mono, int(round(quiet * samplerate)))
     data = np.column_stack([mono] * channels) if channels > 1 else mono
     try:
         sd.play(data, samplerate=samplerate, device=device, blocking=True,
@@ -210,7 +220,7 @@ def cmd_tone(args) -> int:
     for n in range(args.repeat):
         if args.repeat > 1:
             print(f"  pulse {n + 1}/{args.repeat}")
-        play(pulse, samplerate, index, channels)
+        play(pulse, samplerate, index, channels, quiet=QUIET_S)
         if n + 1 < args.repeat:
             time.sleep(args.gap)
     print("Heard anything? Then lower --amp, or move --freq further down.")
@@ -230,7 +240,7 @@ def cmd_keepalive(args) -> int:
     sent = 0
     try:
         while True:
-            play(pulse, samplerate, index, channels)
+            play(pulse, samplerate, index, channels, quiet=QUIET_S)
             sent += 1
             print(f"  {time.strftime('%H:%M:%S')}  pulse {sent}")
             if deadline is not None and time.monotonic() >= deadline:

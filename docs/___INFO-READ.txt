@@ -210,10 +210,11 @@ APPLICATION BEHAVIOUR
     a mute. There is a link at the foot of the window to open it.
 
     Every pulse that went out also carries how the sound device
-    behaved:  "[open 0.02 s, write 0.41 s, latency 0.110 s]" - how
-    long it took to open, how long the writing took, and the buffer
-    it worked with. It is the only trace of the device itself: a
-    pulse can be recorded as sent and still not be heard.
+    behaved:  "[open 0.20 s, write 2.31 s, latency 0.110 s]" - how
+    long it took to open, how long the writing took (the silence
+    around the pulse included), and the buffer it worked with. It is
+    the only trace of the device itself: a pulse can be recorded as
+    sent and still not be heard.
 
     If you would rather not have it, set "log" to false in
     config.json (section 10).
@@ -332,11 +333,16 @@ DYNAMIC VOLUME CORRECTION
   not apply - either it is switched off, or one of the exceptions
   above is in force.
 
-TWO THINGS WORTH KNOWING
+THREE THINGS WORTH KNOWING
 
   The edges of the pulse fade in and out. Without that the tone
   would start and end on a step, and a step is broadband noise -
   a click you hear far better than the tone itself.
+
+  A second of silence goes out before the pulse and after it. A
+  pulse right at the start or the end of its audio stream can
+  click even though its own edges are soft. Sending one therefore
+  takes about 2.5 s in all.
 
   A pulse shorter than two full waves is not a tone but a DC step,
   which the speaker's coupling capacitor eats. The window warns you

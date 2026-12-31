@@ -28,8 +28,8 @@ use it. This project exists because of two things it does not do:
 The **burst instead of a continuous tone** is the deliberate part. Modern
 Standby (the sleep mode of every current Windows laptop) keeps the machine
 partly awake while an audio stream is open, so a program that holds one open
-all day is not free. Here the stream exists for 0.4 seconds out of every 180 —
-the smallest thing that still does the job.
+all day is not free. Here the stream is open for some 2.5 seconds out of every
+180 — the smallest thing that still does the job.
 
 **Picking the output matters** as soon as a machine has more than one — and a
 laptop on a dock, with a monitor and a USB audio interface attached, easily has
@@ -50,11 +50,14 @@ to keep the speakers from switching off. The shipped default is the louder of
 the two, because headroom you cannot hear costs nothing.
 
 Everything is adjustable in the window: 5–100 Hz, 0.1–10 %, 0.1–2 s, every 30 s
-to 15 minutes. Three details are worth knowing before you turn the knobs:
+to 15 minutes. Four details are worth knowing before you turn the knobs:
 
 - **The edges are faded in and out.** Without that, the burst starts and ends
   on a step, and a step is broadband noise — a click you hear far better than
   the tone itself.
+- **A second of silence goes out before the burst and after it**, in the same
+  stream. A burst sent right at the edge of its stream can click, however soft
+  its own edges are.
 - **A burst shorter than two full waves is not a tone**, it is a DC step that
   the speaker's coupling capacitor eats. The window warns you when your
   combination of frequency and length falls under that line.

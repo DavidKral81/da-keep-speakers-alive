@@ -109,6 +109,102 @@ def test_pulse():
           tune.BUFFER_S == K.BUFFER_S, f"tune {tune.BUFFER_S} vs app {K.BUFFER_S}")
 
 
+def test_silence_around_the_pulse():
+    """A pulse right at the edge of its stream clicked; the same pulse with a
+    second of silence on both sides did not. What is checked is what reaches
+    the stream, for the app and for the measuring tool."""
+    print("silence around the pulse")
+    samplerate = 48000
+    wave = K.make_pulse(20, 1.0, 0.4, 0.05, samplerate)
+    streams = []
+
+    class Stream:
+        latency = 0.0
+
+        def __init__(self, **kw):
+            self.blocks = []
+            streams.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def write(self, data):
+            self.blocks.append(np.array(data))
+
+    def edges(data):
+        """Seconds of silence before and after the sound. The pulse itself
+        begins and ends on a zero sample, hence the tolerance below."""
+        loud = np.flatnonzero(np.any(data != 0, axis=1))
+        return loud[0] / samplerate, (len(data) - 1 - loud[-1]) / samplerate
+
+    device = {"name": "Speakers", "index": 0, "samplerate": samplerate,
+              "channels": 2}
+    engine = K.ENGINE
+    saved_stream, saved_play = K.sd.OutputStream, K.play
+    saved_targets, saved_state = K.targets, K.endpoint_state
+    saved_sd_play, saved_cfg = tune.sd.play, dict(K.CFG)
+    saved_engine = (engine.gains, list(engine.error_items), engine.retries,
+                    engine.seen, engine.muted, engine.playing_span)
+    try:
+        K.sd.OutputStream = Stream
+        K.play(device, wave)
+        check("one pulse is one stream", len(streams) == 1, len(streams))
+        data = np.concatenate(streams[0].blocks)
+        before, after = edges(data)
+        check("a second of silence goes out before the pulse",
+              abs(before - 1.0) < 0.001, f"{before:.4f} s")
+        check("and a second after it", abs(after - 1.0) < 0.001,
+              f"{after:.4f} s")
+        start = (len(data) - len(wave)) // 2
+        middle = data[start:start + len(wave)]
+        check("the pulse between them is untouched, on both channels",
+              data.shape[1] == 2 and np.array_equal(middle[:, 0], wave)
+              and np.array_equal(middle[:, 1], wave), data.shape)
+
+        # The window draws its bar for playing_span. Leaving the silence out
+        # would finish the bar while the pulse was still on its way.
+        spans = []
+
+        def record(device, wave):
+            spans.append(engine.playing_span)
+            return FAKE_TIMING
+
+        K.play = record
+        K.targets = lambda devices=None: ([device, dict(device, index=1)], [])
+        K.endpoint_state = lambda: (set(), set(), {})
+        K.CFG.update(active=True, log=True, amp_correction=False,
+                     duration_s=0.4)
+        engine.send(" (test)")
+        whole = 2 * (len(data) / samplerate + K.BUFFER_S)
+        check("the bar lasts for all of it, on every device",
+              len(spans) == 2 and abs(spans[0] - whole) < 0.001,
+              f"{spans} vs {whole}")
+
+        # The tool has to play what the app plays, or it measures something
+        # else. Its countable beeps are the exception: silence between them
+        # would change what --check counts.
+        sent = []
+        tune.sd.play = lambda data, **kw: sent.append(np.array(data))
+        tune.play(wave, samplerate, 0, 2, quiet=tune.QUIET_S)
+        check("the measuring tool sends the pulse exactly like the app",
+              np.array_equal(sent[0], data), sent[0].shape)
+        sent.clear()
+        tune.play(wave, samplerate, 0, 2)
+        check("and leaves the countable beeps alone",
+              len(sent[0]) == len(wave), len(sent[0]))
+    finally:
+        K.sd.OutputStream, K.play = saved_stream, saved_play
+        K.targets, K.endpoint_state = saved_targets, saved_state
+        tune.sd.play = saved_sd_play
+        K.CFG.clear()
+        K.CFG.update(saved_cfg)
+        (engine.gains, engine.error_items, engine.retries, engine.seen,
+         engine.muted, engine.playing_span) = saved_engine
+
+
 # ------------------------------------------------------------ pulse bar
 
 def test_pulse_bar():
@@ -2709,7 +2805,8 @@ def test_one_endpoint_that_will_not_answer():
 
 
 def main():
-    for test in (test_pulse, test_pulse_bar, test_pulse_failure_clears_the_bar,
+    for test in (test_pulse, test_silence_around_the_pulse,
+                 test_pulse_bar, test_pulse_failure_clears_the_bar,
                  test_devices, test_the_measuring_tool_finds_the_default,
                  test_start_at_logon_says_what_really_happened,
                  test_what_a_missing_device_reports,

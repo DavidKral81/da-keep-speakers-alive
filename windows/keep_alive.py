@@ -11,7 +11,8 @@ How it works:
 Why a short PULSE and not a permanent tone (what SoundKeeper and SpeakerAwake
 do): this machine sleeps in Modern Standby (S0), where a permanently open
 audio stream can keep the system out of its low power state. A 0.4 s burst
-every three minutes is the smallest intervention that does the job.
+every three minutes, with a second of silence on either side of it, is the
+smallest intervention that does the job without a click.
 
 Why a running process and not a scheduled task every three minutes: 480 starts
 of the interpreter a day, and Task Scheduler is exactly the place where
@@ -1268,6 +1269,17 @@ def make_pulse(freq, amp_percent, duration, fade, samplerate):
 # nothing next to an interval counted in minutes.
 BUFFER_S = 0.1
 
+# Silence sent in the same stream before the pulse and after it.
+#
+# A pulse at the very edge of its stream clicked, every time. Told apart by
+# ear, three tries each: the bare pulse clicked, silence alone did not, and the
+# bare pulse clicked just the same while another stream kept the output
+# running - so it is not the device starting up. With this silence on both
+# sides the same pulse was clean. Which of the two edges clicks was not told
+# apart, and a second is the length that was listened to, not the shortest one
+# that would do.
+QUIET_S = 1.0
+
 
 def play(device, wave):
     """Play one pulse on one device. Raises on failure - the caller logs it.
@@ -1285,7 +1297,9 @@ def play(device, wave):
     without the ordinary ones next to it to compare against.
     """
     channels = device["channels"]
-    data = np.tile(wave.reshape(-1, 1), (1, channels))
+    # One write, so that nothing can slip in between the silence and the pulse.
+    quiet = int(round(QUIET_S * device["samplerate"]))
+    data = np.tile(np.pad(wave, quiet).reshape(-1, 1), (1, channels))
     with AUDIO_LOCK:
         started = time.monotonic()
         with sd.OutputStream(device=device["index"],
@@ -1634,8 +1648,10 @@ class Engine(threading.Thread):
         # BUFFER_S is part of it: the sound does not start when write() is
         # called, it starts once the buffer has filled, and play() waits for
         # that same buffer to drain before closing. Counting only the duration
-        # left the bar finished while the speaker was still sounding.
-        self.playing_span = (duration + BUFFER_S) * len(chosen)
+        # left the bar finished while the speaker was still sounding. The
+        # silence on both sides of the pulse counts for the same reason.
+        self.playing_span = ((QUIET_S + duration + QUIET_S + BUFFER_S)
+                             * len(chosen))
         self.playing_from = time.monotonic()
         asked = float(CFG.get("amp_percent", 1.0))
         # What each device was really given. Only filled in when the correction

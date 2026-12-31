@@ -5,6 +5,9 @@ Earlier versions are described in the notes of each
 
 ## 1.7.0 — unreleased
 
+- The pulse no longer clicks on outputs where it did so every time: a second
+  of silence now goes out before it and after it. Sending a pulse takes about
+  2.5 s instead of 0.5 s, and the bar in the window shows all of it.
 - A crash now leaves its trace in the log. An error nothing else caught —
   in the app, in one of its threads or in the window — is written with where
   it happened; an error in the window also shows in the window, and the app

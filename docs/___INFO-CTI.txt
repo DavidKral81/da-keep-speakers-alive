@@ -202,11 +202,12 @@ CHOVÁNÍ APLIKACE
     dole v okně.
 
     U každého odeslaného impulzu je v logu i to, jak se zvukové
-    zařízení zachovalo:  "[open 0.02 s, write 0.41 s, latency
+    zařízení zachovalo:  "[open 0.20 s, write 2.31 s, latency
     0.110 s]" — jak dlouho trvalo ho otevřít, jak dlouho do něj
-    zápis, a s jakým bufferem pracovalo. Je to jediná stopa po
-    zařízení samotném: impulz může být v logu zapsaný jako
-    odeslaný a reproduktor ho přesto neuslyší.
+    zápis (i s tichem kolem impulzu), a s jakým bufferem
+    pracovalo. Je to jediná stopa po zařízení samotném: impulz
+    může být v logu zapsaný jako odeslaný a reproduktor ho přesto
+    neuslyší.
 
     Když ho přesto nechceš, přepiš v config.json (oddíl 10)
     hodnotu "log" na false.
@@ -320,11 +321,15 @@ DYNAMICKÁ KOREKCE HLASITOSTI
   se neuplatnila — buď je vypnutá, nebo platí jedna z výjimek
   výš.
 
-DVĚ VĚCI, KTERÉ STOJÍ ZA TO VĚDĚT
+TŘI VĚCI, KTERÉ STOJÍ ZA TO VĚDĚT
 
   Okraje impulzu se plynule zesilují a zeslabují. Bez toho by tón
   začínal a končil skokem, a skok je širokopásmový šum — lupnutí,
   které je slyšet mnohem líp než samotný tón.
+
+  Před impulzem i po něm pošle aplikace vteřinu ticha. Impulz
+  hned na začátku nebo na konci zvukového proudu může lupnout,
+  i když má okraje plynulé. Celé odeslání tak trvá asi 2,5 s.
 
   Impulz kratší než dvě celé vlny není tón, ale stejnosměrný skok,
   který vazební kondenzátor v reproduktoru sežere. Okno na to

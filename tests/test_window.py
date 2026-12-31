@@ -68,9 +68,12 @@ def step(name, action):
 
 
 # The whole app, from the sources, with an output that only pretends: play()
-# takes sys.argv[1] seconds. Nothing makes a sound; an icon shows for a moment.
+# takes the given number of seconds. Nothing makes a sound; an icon shows for
+# a moment. A copy that hangs prints where each of its threads stands - counted
+# from the moment it starts quitting, because a computer that is busy with
+# something else can take a minute just to start it.
 QUITTING = """
-import sys, time
+import faulthandler, sys, time
 sys.path.insert(0, sys.argv.pop(1))
 takes, waits = float(sys.argv.pop(1)), float(sys.argv.pop(1))
 import keep_alive as K
@@ -86,6 +89,11 @@ K.play = play
 K.CFG.update(active=True, log=True)
 if waits:
     K.ENGINE.QUIT_WAIT_S = waits
+stop = K.ENGINE.stop.set
+def quitting():
+    faulthandler.dump_traceback_later(15, exit=True)
+    stop()
+K.ENGINE.stop.set = quitting
 sys.exit(K.main())
 """
 
@@ -97,20 +105,26 @@ def quitting_during_a_pulse():
         for name, takes, waits in (("ends", 5, 0), ("stuck", 60, 1)):
             folder = Path(tempfile.mkdtemp(prefix="dksa-quit-"))
             windows = Path(K.__file__).resolve().parent
-            runs.append((name, folder, subprocess.Popen(
-                [sys.executable, "-c", QUITTING, str(windows), str(takes),
-                 str(waits), "--no-dialog", "--quit-after", "3"],
-                env=dict(os.environ, DKSA_DATA_DIR=str(folder)))))
+            with open(folder / "errors.txt", "wb") as errors:
+                runs.append((name, folder, subprocess.Popen(
+                    [sys.executable, "-c", QUITTING, str(windows), str(takes),
+                     str(waits), "--no-dialog", "--quit-after", "3"],
+                    env=dict(os.environ, DKSA_DATA_DIR=str(folder)),
+                    stderr=errors)))
         logs = {}
         for name, folder, process in runs:
             try:
-                code = process.wait(timeout=30)
+                code = process.wait(timeout=150)
             except subprocess.TimeoutExpired:
-                raise AssertionError(f"{name}: did not quit within 30 s")
-            assert code == 0, f"{name}: exit {code}"
+                code = "still running after 150 s"
+            log = folder / "keep_alive.log"
             logs[name] = [line.split("  ", 1)[-1] for line in
-                          (folder / "keep_alive.log").read_text(
-                              encoding="utf-8").splitlines()]
+                          (log.read_text(encoding="utf-8").splitlines()
+                           if log.exists() else [])]
+            assert code == 0, "\n".join(
+                [f"{name}: exit {code}", *logs[name],
+                 (folder / "errors.txt").read_text(encoding="utf-8",
+                                                   errors="replace")])
         for name, lines in logs.items():
             assert any("play begins" in line for line in lines), (name, lines)
             assert sum("Ended" in line for line in lines) == 1, (name, lines)

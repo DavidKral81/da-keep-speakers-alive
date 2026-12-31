@@ -12,7 +12,8 @@ native really crashes the process below Python: Windows writes an
 C:\\ProgramData\\Microsoft\\Windows\\WER. The next start must copy both the
 faulthandler trace and that record into the log. Where Windows records no
 crash of any program (a Python crashed on purpose proves it), the checks that
-need the record are listed as NOT CHECKED instead of failing.
+need the record are listed as NOT CHECKED instead of failing. The copies start
+with the default error mode, whatever mode the shell running this test has.
 
 Run:  .venv\\Scripts\\python.exe tests\\test_crash.py
       (after installer\\build_installer.ps1; without the built program the
@@ -44,6 +45,10 @@ if "--built" in sys.argv:
 APP = "Da Keep Speakers Alive"
 FAILED = []
 NOT_CHECKED = []
+# CREATE_DEFAULT_ERROR_MODE. A process passes its error mode on to the ones it
+# starts, and some shells and editors run with "report no crashes" - Windows
+# would then record nothing about a copy started from them.
+DEFAULT_ERROR_MODE = 0x04000000
 
 
 def check(name, condition, detail=""):
@@ -127,7 +132,8 @@ def run(exe, env, *args, limit=40):
     would otherwise wait for someone to close it - and if someone at the
     computer did, the run would look as if it had ended on its own.
     """
-    process = subprocess.Popen([str(exe), *args], env=env)
+    process = subprocess.Popen([str(exe), *args], env=env,
+                               creationflags=DEFAULT_ERROR_MODE)
     try:
         until = time.monotonic() + limit
         while time.monotonic() < until:
@@ -156,7 +162,7 @@ def crash_a_python():
     process = subprocess.Popen(
         [python, "-I", "-c",
          "import ctypes; ctypes.c_int.from_address(0).value"],
-        stderr=subprocess.DEVNULL)
+        stderr=subprocess.DEVNULL, creationflags=DEFAULT_ERROR_MODE)
     code = process.wait(timeout=30)
     if code != 0xC0000005:
         raise RuntimeError(f"the control crash ended with {code:#x}")
@@ -259,7 +265,7 @@ def main():
 
         print("two test copies on one data folder")
         first = subprocess.Popen([str(exe), "--crash", "none", *test, "8"],
-                                 env=env)
+                                 env=env, creationflags=DEFAULT_ERROR_MODE)
         try:
             time.sleep(3)
             code = run(exe, env, "--crash", "none", *test, "3")
@@ -275,7 +281,7 @@ def main():
 
         print("the user signs out of Windows")
         leaving = subprocess.Popen([str(exe), "--crash", "none", *test, "8"],
-                                   env=env)
+                                   env=env, creationflags=DEFAULT_ERROR_MODE)
         try:
             answer = end_the_session(leaving.pid)
             code = leaving.wait(timeout=40)

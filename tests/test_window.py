@@ -158,7 +158,7 @@ def main():
         # a bar that is told nothing and therefore never moves - exactly the
         # regression the check below exists for
         K.PulseBar.show = lambda self, done, span, error=None, partly=False: None
-        # the tray as it was before 20.08.2026: four states out of five, so
+        # the tray as it once was: four states out of five, so
         # "partial" threw a KeyError and the icon froze for good
         K.COLORS.pop("partial", None)
         # one tray label written out by hand instead of looked up - the menu
@@ -167,8 +167,8 @@ def main():
         _tx = K.tx
         K.tx = lambda key, **kw: ("Ukončit aplikaci" if key == "tray_quit"
                                   else _tx(key, **kw))
-        # a card with a hole under it - what the grid layout did before
-        # 22.08.2026, when a short card left the height of the taller one
+        # a card with a hole under it - what the grid layout did,
+        # when a short card left the height of the taller one
         # beside it as empty space
         _relayout = K.Settings._relayout
 
@@ -353,7 +353,7 @@ def main():
             Its labels are functions so that pystray asks for them each time
             the menu is opened. But "is the label a function?" tests nothing:
             pystray wraps a hard-coded string into a function just the same
-            (measured 20.08.2026 - callable() on the raw attribute of an item
+            (measured - callable() on the raw attribute of an item
             made from a plain string is True as well). The only question worth
             asking is the behaviour: does the SAME menu say something else
             afterwards?
@@ -754,7 +754,7 @@ def main():
         def two_columns_without_gaps():
             """Wide window: the cards must sit right under one another.
 
-            Until 22.08.2026 the cards were placed in a grid, and a grid row
+            The cards used to be placed in a grid, and a grid row
             is as tall as the TALLER of its two cards - a short card left
             some two hundred pixels of empty space under itself while the
             tall one beside it filled the row. Measured, not eyeballed:

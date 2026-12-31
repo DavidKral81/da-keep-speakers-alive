@@ -301,7 +301,7 @@ def set_task_enabled(enabled):
     registered with "restart on failure" (3 attempts, one minute apart - see
     autostart_set in keep_alive.py), and taskkill counts as a failure. Left
     alone, the scheduler starts the OLD copy again a minute later, out of the
-    very folder being overwritten. Measured on this machine on 19.08.2026: a
+    very folder being overwritten. Measured on this machine: a
     killed instance came back on its own.
 
     Returns whether the scheduler accepted it, so a caller that can do
@@ -354,7 +354,7 @@ def stop_running_app():
 
     Returns False when something is STILL running afterwards. That really
     happens: a copy started from source can have an empty command line in
-    Win32_Process (measured on 19.08.2026 - a process started hours earlier
+    Win32_Process (measured - a process started hours earlier
     showed no command line at all), and the search below then misses it.
     Killing every pythonw.exe instead is not an option - other people's Python
     programs run on the same machine. So the honest answer is to say it did

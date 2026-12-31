@@ -149,7 +149,7 @@ def read_json(path):
     Notepad saves UTF-8 WITH a BOM, and so does PowerShell's
     `Set-Content -Encoding utf8`. json.loads() refuses those three bytes, so
     without "utf-8-sig" every setting the user edited by hand would fall back
-    to the defaults - which is exactly what happened here on 19.08.2026.
+    to the defaults - which is exactly what happened here.
     Writing stays plain "utf-8", so we never produce a BOM ourselves.
     """
     return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -265,6 +265,29 @@ LOG_MAX = 2_000_000      # 2 MB, then a new file is started
 _LOG_LOCK = threading.RLock()
 
 
+_SID_TEXT = re.compile(r"S-1-5-21(?:-\d+)+")
+
+
+def _private(text):
+    """Mask what identifies the user in a text bound for the log.
+
+    An error's own text often carries a full path (a file that would not
+    open), and a failed system query its command line with the user's SID.
+    The manuals tell the user to report crash lines on the project page.
+
+    Any run of slashes separates the parts: Python quotes the file name of an
+    OSError with every backslash doubled, and other code writes "/".
+    """
+    # Not Path.home(): that raises where Windows names no profile folder, and
+    # writing a line must never fail over what the line says.
+    home = os.path.expanduser("~")
+    if len(home) > 3:                  # never mask a bare "C:\"
+        parts = [re.escape(part) for part in re.split(r"[\\/]+", home) if part]
+        text = re.sub(r"[\\/]+".join(parts), "%USERPROFILE%", text,
+                      flags=re.IGNORECASE)
+    return _SID_TEXT.sub("S-1-5-21-...", text)
+
+
 def log(msg):
     """Write one line. True when it really reached the file - the crash trace
     is emptied only once its copy in the log is known to be there."""
@@ -273,7 +296,8 @@ def log(msg):
 
 
 def _write_log(msg):
-    line = f"{datetime.now():%d.%m.%Y %H:%M:%S}  {msg}"
+    # Masked here, on the one way into the log, so no line can forget to.
+    line = f"{datetime.now():%d.%m.%Y %H:%M:%S}  {_private(msg)}"
     print(line)
     if not CFG.get("log", True):
         return False
@@ -319,23 +343,6 @@ def log_pending_problems():
 
 # ------------------------------------------------------- unhandled errors
 
-_SID_TEXT = re.compile(r"S-1-5-21(?:-\d+)+")
-
-
-def _private(text):
-    """Mask what identifies the user in a text bound for the log.
-
-    An error's own text often carries a full path (a file that would not
-    open), and a failed system query its command line with the user's SID.
-    The manuals tell the user to report crash lines on the project page.
-    """
-    home = str(Path.home())
-    if len(home) > 3:                  # never mask a bare "C:\"
-        text = re.sub(re.escape(home), "%USERPROFILE%", text,
-                      flags=re.IGNORECASE)
-    return _SID_TEXT.sub("S-1-5-21-...", text)
-
-
 # What has been written this run, so an error repeating itself - a window
 # callback fires 25 times a second while the pulse bar runs - cannot push the
 # real history out through the 2 MB rotation.
@@ -356,7 +363,7 @@ def log_crash(where, kind, value, tb):
     find the line.
     """
     frames = traceback.extract_tb(tb)[-CRASH_FRAMES:] if tb else []
-    first = _private(f"Unhandled error ({where}): {kind.__name__}: {value}")
+    first = f"Unhandled error ({where}): {kind.__name__}: {value}"
     last = (f"{frames[-1].filename}:{frames[-1].lineno}" if frames else "")
     signature = (first, last)
     # The whole block under the log's own lock: two threads failing at once
@@ -406,7 +413,7 @@ def install_crash_hooks(root=None):
     and only then redirect the log, so hooks taken over at import would write
     a test's own crash into the user's real log.
 
-    Measured on a --windowed PyInstaller build (30.11.2026): it calls
+    Measured on a --windowed PyInstaller build: it calls
     sys.excepthook first and only then shows its own message box, so the hook
     is enough and the box stays as the thing the user sees.
     """
@@ -451,7 +458,7 @@ def start_crash_trace():
     Only for the instance that really runs (after the single-instance check):
     a second copy opening the file would wipe the trace of the one running.
 
-    Measured 30.11.2026 before relying on it: 30 pulses with the volume
+    Measured before relying on it: 30 pulses with the volume
     correction on (COM reads, PortAudio) under faulthandler wrote nothing - a
     handled Windows exception would have shown up as a false crash.
     """
@@ -591,7 +598,7 @@ def report_windows_crashes(exe=None, run=None):
     Only the module's name goes into the log, not its path: that lives in
     the user's profile more often than not.
 
-    The record format was measured on this machine (30.11.2026) on a crash
+    The record format was measured on this machine on a crash
     of a test build: named fields in EventData, the user's SID in System.
     "Application Hang" (1002) is not read: no sample of it to measure.
     """
@@ -621,7 +628,7 @@ def report_windows_crashes(exe=None, run=None):
                               "/rd:true", "/c:200", "/uni:true"])
         if code != 0:
             # With /uni:true the error text is UTF-16 too, but without the
-            # byte order mark the output has (measured 30.11.2026).
+            # byte order mark the output has (measured).
             raise OSError(f"wevtutil answered {code}: "
                           f"{err.decode('utf-16-le', 'replace')[:120].strip()}")
         text = out.decode("utf-16") if out else ""
@@ -863,8 +870,8 @@ def targets(devices=None):
 #
 # Measured here, from inside the app rather than a prototype: one full look -
 # every active output, its name, its mute flag, its level and its attenuation -
-# takes 6.6 ms (median of 20, min 5.0, max 10.0; four outputs on this machine,
-# 29.08.2026). It rides along with the device scan, measured at 52 ms, so it
+# takes 6.6 ms (median of 20, min 5.0, max 10.0; four outputs on this
+# machine). It rides along with the device scan, measured at 52 ms, so it
 # runs once every SCAN_S and needs no timer of its own.
 
 _ole32 = ctypes.windll.ole32
@@ -1547,7 +1554,7 @@ class Engine(threading.Thread):
     # How often to look for a speaker that has just been plugged in - or that
     # Windows has stopped muting. This one cannot run every second like the
     # rest of the loop: seeing a new device means restarting PortAudio,
-    # measured at 52 ms on this machine (median of ten runs on 27.08.2026; an
+    # measured at 52 ms on this machine (median of ten runs; an
     # earlier run of twelve gave 64 ms, so take it as "tens of milliseconds",
     # not as a constant). Every second would be 5 % of a core spent on an app
     # that is meant to be unnoticeable. Ten seconds is nothing next to an
@@ -1916,7 +1923,7 @@ class Engine(threading.Thread):
           the engine believed a couple of minutes had passed.
         - Windows' own count of time spent asleep going up (slept_since_boot).
           That is all that is left where monotonic counts the sleep IN, and it
-          does: on 19.09.2026, monotonic, perf_counter, QPC and GetTickCount64
+          does: on one machine monotonic, perf_counter, QPC and GetTickCount64
           all read the same on that same machine, 31 703 s of standby
           included. The drift was zero, three wake-ups in a row went
           unnoticed, and the speakers stayed asleep with nothing in the log to

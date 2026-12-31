@@ -482,7 +482,7 @@ def test_start_at_logon_says_what_really_happened():
 def test_what_a_missing_device_reports():
     """An unplugged device must be reported as unplugged - and as nothing else.
 
-    Until 19.08.2026 the app said both "no device is selected" AND "device X is
+    The app once said both "no device is selected" AND "device X is
     not connected" in the same breath, and the first half was simply untrue.
     The counter-case is right below it: with nothing selected the plea to pick
     a device has to stay, or the fix would have silenced a real message.
@@ -544,7 +544,7 @@ def test_what_a_missing_device_reports():
               "není připojené" in error, error)
 
         # The log was the last output still calling this a total failure. In
-        # the real log of 27.08.2026 it produced twenty lines that read like
+        # a real log it produced twenty lines that read like
         # twenty dead pulses, while the pulse was in fact going out to the
         # default device the whole time - and the log is what a bug report is
         # built from.
@@ -710,7 +710,7 @@ def test_a_sleep_is_noticed():
       standby in the real log went by as "a couple of minutes".
     - the time Windows says the machine has spent asleep going up. That is the
       only sign left where monotonic counts the sleep IN, which is what a
-      real machine did on 19.09.2026: monotonic, perf_counter, QPC and
+      real machine did: monotonic, perf_counter, QPC and
       GetTickCount64 all agreed, 31 703 s of standby included, so the drift
       above was zero and three wake-ups in a row went unnoticed.
 
@@ -2496,6 +2496,27 @@ def test_unhandled_errors_reach_the_log():
               home not in written() and "%USERPROFILE%" in written(),
               written()[-200:])
 
+        # The same path the way Python itself writes it: a real file error
+        # quotes the name with doubled backslashes, other code uses slashes.
+        who = Path.home().name
+        for what, shown in (
+                ("a file error", FileNotFoundError(
+                    2, "No such file", f"{home}\\one\\settings.json")),
+                ("a path with slashes",
+                 ValueError(f"{Path.home().as_posix()}/two/settings.json"))):
+            K.LOG_PATH.write_text("", encoding="utf-8")
+            K.log_crash("main", *raised(shown))
+            check(f"and in {what} too, however it is written",
+                  "settings.json" in written() and "%USERPROFILE%" in written()
+                  and f"Users\\{who}".lower() not in
+                  written().replace("\\\\", "\\").replace("/", "\\").lower(),
+                  written()[-300:])
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        K.log(f"Could not open {home}\\three.txt: S-1-5-21-1-2-3-1001")
+        check("and in every other line of the log",
+              "Could not open %USERPROFILE%\\three.txt: S-1-5-21-..."
+              in written() and "1001" not in written(), written())
+
         root = FakeRoot()
         K.install_crash_hooks(root)
         check("the hooks are installed when asked",
@@ -2861,7 +2882,7 @@ def test_a_test_copy_cannot_pulse_or_touch_the_scheduler():
         K.CRASH = "none"
         # No message box whatever happens: on code without the guard this
         # check is supposed to fail, not to put a dialog in front of the user
-        # (it did once, 01.12.2026). Every command is recorded, none is run.
+        # (it did once). Every command is recorded, none is run.
         K.NO_DIALOG = True
         K._quiet = lambda command: (asked.append(command), False)[1]
         K.ENGINE.pulse_now = False

@@ -50,8 +50,8 @@ def refuse_if_the_app_is_running():
     """Do not run while the real app is up - the test would kill it.
 
     Steps 3 and 6 stop whatever holds the app's lock, and that is exactly what
-    a copy the user started is doing. It happened once (19.08.2026): the run
-    took down a session that had been up since 16:13 and deleted the scheduled
+    a copy the user started is doing. It happened once: the run
+    took down a session that had been up for hours and deleted the scheduled
     task with it. Restarting it afterwards is not offered on purpose - the
     test cannot know how it was started (task, start.bat, installed .exe), and
     a promise it cannot keep is worse than a clear instruction.
@@ -69,7 +69,7 @@ def block_system_changes():
 
     install() asks the app to register or remove the logon task, and the app
     uses one task name for everyone - so a test run deleted the user's real
-    task (19.08.2026). Those two commands are recorded instead of run; every
+    task once. Those two commands are recorded instead of run; every
     other command still goes through, because stopping processes and listing
     tasks is what steps 3 and 6 are actually testing.
     """

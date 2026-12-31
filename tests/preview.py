@@ -206,7 +206,10 @@ def main():
         for width in widths:
             settings.open()
             window = settings.win
-            window.geometry(f"{width}x900+40+40")
+            # At the very top: Windows does not draw what is off the screen,
+            # and with the display scaled up there is little room below. The
+            # missing strip then looks like a fault of the window.
+            window.geometry(f"{width}x900+40+0")
             window.update()
             time.sleep(0.8)              # let the redraw after the resize finish
             # A pulse in mid-flight, so the bar is actually IN the picture -

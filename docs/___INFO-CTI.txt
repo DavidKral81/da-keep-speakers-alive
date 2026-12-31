@@ -385,15 +385,19 @@ v Plánovači úloh Windows s názvem "Da Keep Speakers Alive":
   - spuštění hned po přihlášení, bez zpoždění (reproduktory
     spí od chvíle, kdy byl počítač vypnutý, takže impulz
     potřebují právě teď)
-  - restart při selhání: po 1 minutě, nejvýše 3x
+  - každých 5 minut kontrola, že aplikace běží. Když spadla,
+    úloha ji spustí znovu; když běží, kontrola hned a potichu
+    skončí. Aplikaci, kterou ukončíš sám, nechá vypnutou až do
+    dalšího přihlášení do Windows (nebo dokud ji nespustíš)
   - bez časového omezení běhu (jinak by ji Windows po 3 dnech
     ukončily)
   - běží i na baterii
-  - NEBUDÍ počítač (úloha nemá časový spouštěč a "probudit
-    počítač" je vypnuté — tahle aplikace nesmí být důvod,
-    proč se počítač zapne)
+  - NEBUDÍ počítač ("probudit počítač" je vypnuté — tahle
+    aplikace nesmí být důvod, proč se počítač zapne)
 
-Vypnutím přepínače se úloha smaže.
+Vypnutím přepínače se úloha smaže. Úloha vytvořená starší verzí
+aplikace kontrolu po 5 minutách nemá; doplní ji nová instalace,
+nebo vypnutí a zapnutí přepínače.
 
 Když se úlohu nepodaří vytvořit (třeba kvůli oprávnění), aplikace to
 NAHLÁSÍ a přepínač zůstane vypnutý. Záměrně se v takovém případě
@@ -495,11 +499,28 @@ keep_alive.log (kde leží, je v oddílu 10). Log je vždy anglicky.
       běží normálně; jen pád pod Pythonem by nezanechal vlastní
       stopu (Windows ho zaznamenají i tak).
 
+  „The audio library is running again.“
+      Zvuková část aplikace se předtím nerozběhla (řádek „Could not
+      re-read the device list“ nebo „The audio library did not
+      start“) a teď už zase běží. Aplikace to zkouší sama po pár
+      sekundách a impulz pak pošle hned; ty nemusíš nic.
+
+  „Windows and the audio library do not list the same outputs.“
+      Windows znají jiné výstupy než zvuková část aplikace. Impulzy
+      chodí dál. Nově zapojený reproduktor pozná aplikace ve chvíli,
+      kdy ho Windows ohlásí, nejpozději při dalším impulzu.
+
   Ikona není vidět
       Bude schovaná pod šipkou skrytých ikon vpravo dole.
 
   Aplikace nejde spustit dvakrát
       Tak je to správně — druhý pokus jen oznámí, že už běží.
+      Když ji spustíš hned po ukončení, počká, až ta předchozí
+      dohraje impulz, a teprve pak se objeví ikona (nejvýš 15 s).
+
+  Ukončená aplikace se sama nespustila
+      Tak je to správně — co ukončíš sám, zůstane vypnuté do dalšího
+      přihlášení. Sama se vrátí jen po pádu, viz oddíl 7.
 
   Reproduktor v seznamu chybí
       "Načíst seznam zařízení znovu". Před každým impulzem se
@@ -552,10 +573,15 @@ DATOVÁ SLOŽKA
                            opíše do logu a vyprázdní
       crash-trace.1.txt    jen když log ten opis nepřijal: stopa
                            odložená stranou
+      quit-by-user.txt     je tu, jen když jsi aplikaci ukončil
+                           sám; podle něj ji Plánovač úloh nechá
+                           vypnutou
 
 VE SLOŽCE PROJEKTU (zdrojový kód)
 
   windows\keep_alive.py       celá aplikace (jádro, ikona, okno)
+  windows\startup.py          rozhodne, jestli má start z Plánovače
+                              úloh vůbec co dělat
   windows\texts.py            všechny texty česky i anglicky
   windows\marks.py            kreslená zaškrtávátka a vlaječky
                               jazyků (ta systémová jsou titěrná);
@@ -594,6 +620,9 @@ PŘEPÍNAČE APLIKACE
   start.bat --quit-after N    sám skončit po N sekundách (testy)
   start.bat --no-dialog       nikdy neukazovat okénko s hláškou
                               (testy)
+  --scheduled                 spuštěno Plánovačem úloh: když aplikace
+                              běží nebo ji uživatel ukončil, hned
+                              a potichu skončí
   --crash main|tk|thread|native|none
                               úmyslný pád (tests\test_crash.py);
                               jen spolu s --no-dialog a

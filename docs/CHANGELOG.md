@@ -20,13 +20,26 @@ Earlier versions are described in the notes of each
 - At most 20 different unhandled errors are written per run, each block whole
   even when several threads fail at once. A test copy started with `--crash`
   sends no pulse on request and leaves the logon task alone.
+- An app that has crashed comes back within five minutes: the logon task now
+  checks every five minutes that it is running. Until now it brought back only
+  a copy the task itself had started, not one started by the installer or by
+  hand. An app you quit yourself stays off until you next sign in to Windows.
+  Installing this version updates the task.
+- When the audio library fails to start — while Windows is still signing in,
+  say — the app keeps trying and sends the pulse as soon as it succeeds. It
+  used to stay silent until it was restarted, or not start at all.
+- The app reserves about 30 MB of memory instead of several hundred.
 - Looking for newly connected speakers no longer restarts the audio library
   every ten seconds, only when Windows reports a change. The library once
-  crashed the app during such a restart.
+  crashed the app during such a restart. Where Windows and the library never
+  agree on the outputs, that is written into the log once.
 - The window no longer freezes while an output takes long to open: it shows
-  the last known list, and reloading the list waits for the pulse to end.
+  the last known list, and reloading the list waits for the pulse to end, even
+  when the window is closed meanwhile.
 - Quitting lets a pulse finish on the output it is playing on instead of
-  cutting it off; other selected outputs are skipped.
+  cutting it off; other selected outputs are skipped, and the log names them.
+  Starting the app again at that moment waits for the old copy to end instead
+  of answering that it is already running.
 - With several speakers selected, reloading the list in the middle of a pulse
   can no longer send the rest of it to a different output.
 - Signing out of Windows and shutting it down are written into the log as the

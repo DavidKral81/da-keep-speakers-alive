@@ -398,15 +398,20 @@ a task in Windows Task Scheduler named "Da Keep Speakers Alive":
   - starts at logon, with no delay (the speakers have been
     asleep since the machine was switched off, so that is
     exactly when they need the pulse)
-  - restart on failure: after 1 minute, at most 3 times
+  - every 5 minutes, a check that the app is running. If it has
+    crashed, the task starts it again; if it is running, the check
+    ends at once and without a word. An app you quit yourself is
+    left alone until you next sign in to Windows (or start it)
   - no execution time limit (otherwise Windows would kill it after
     3 days)
   - runs on battery too
-  - DOES NOT WAKE the computer (the task has no time trigger and
-    "wake the computer to run this task" is off - this app must
-    never be a reason for the machine to switch itself on)
+  - DOES NOT WAKE the computer ("wake the computer to run this
+    task" is off - this app must never be a reason for the machine
+    to switch itself on)
 
-Turning the switch off deletes the task.
+Turning the switch off deletes the task. A task created by an
+older version of the app has no check every 5 minutes; installing
+again adds it, and so does turning the switch off and on.
 
 If the task cannot be created (permissions, say), the app SAYS SO
 and the switch stays off. Nothing is substituted on purpose -
@@ -506,13 +511,32 @@ Look at "Status" in the window first, then at keep_alive.log
       runs normally; only a crash below Python would leave no trace
       of its own (Windows still records it).
 
+  "The audio library is running again."
+      The sound part of the app had failed to start before (the line
+      "Could not re-read the device list" or "The audio library did
+      not start") and runs again now. The app keeps trying by itself
+      every few seconds and then pulses at once; there is nothing
+      for you to do.
+
+  "Windows and the audio library do not list the same outputs."
+      Windows knows other outputs than the sound part of the app
+      does. Pulses carry on. A newly plugged-in speaker is noticed
+      when Windows reports it, at the next pulse at the latest.
+
   The icon is not there
       It will be hidden under the arrow for hidden icons at the
       bottom right.
 
   The app will not start twice
       That is correct - the second attempt only says it is already
-      running.
+      running. Started right after you quit it, the app waits for
+      the previous one to finish its pulse, and the icon shows up
+      only then (15 s at most).
+
+  An app you quit did not start again by itself
+      That is correct - what you quit yourself stays off until you
+      next sign in. It comes back by itself only after a crash, see
+      section 7.
 
   A speaker is missing from the list
       "Reload the list of devices". The list is also re-read before
@@ -567,10 +591,15 @@ DATA FOLDER
                            into the log and empties it
       crash-trace.1.txt    only when the log could not take that
                            copy: the trace kept aside
+      quit-by-user.txt     there only when you quit the app
+                           yourself; it is how Task Scheduler
+                           knows to leave it off
 
 IN THE PROJECT FOLDER (source)
 
   windows\keep_alive.py       the whole app (engine, icon, window)
+  windows\startup.py          decides whether a start by Task
+                              Scheduler has anything to do
   windows\texts.py            every text, Czech and English
   windows\marks.py            hand-drawn checkboxes and language
                               flags (the system ones are tiny);
@@ -608,6 +637,9 @@ COMMAND LINE SWITCHES
   start.bat --quit-after N    quit on its own after N seconds
                               (for the tests)
   start.bat --no-dialog       never show a message box (tests)
+  --scheduled                 started by Task Scheduler: ends at once
+                              and without a word when the app is
+                              running or the user has quit it
   --crash main|tk|thread|native|none
                               crash on purpose (tests\test_crash.py);
                               only together with --no-dialog and

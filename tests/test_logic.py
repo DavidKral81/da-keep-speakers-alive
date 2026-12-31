@@ -12,6 +12,8 @@ report as a check that does not work at all.
 import ctypes
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -33,6 +35,7 @@ TEST_DATA.mkdir(exist_ok=True)
 os.environ["DKSA_DATA_DIR"] = str(TEST_DATA)
 
 import keep_alive as K                                  # noqa: E402
+import startup                                          # noqa: E402
 import texts                                            # noqa: E402
 import tune                                             # noqa: E402
 
@@ -1885,8 +1888,9 @@ def test_a_pulse_to_several_outputs():
         engine.send(" (test)")
         check("quitting during the first: the second is not started",
               played == ["One"], played)
-        check("and the log says what did go out", len(lines) == 1
-              and "One" in lines[0] and "Two" not in lines[0], lines)
+        check("and the log says what did go out and what was left out",
+              len(lines) == 1 and "-> One (" in lines[0]
+              and lines[0].endswith("| quitting, not sent to: Two"), lines)
 
         played.clear()
         lines.clear()
@@ -1895,6 +1899,15 @@ def test_a_pulse_to_several_outputs():
         check("quitting before it began: nothing sent, nothing recorded",
               (played, lines, answer, engine.count) == ([], [], None, count),
               (played, lines, answer, engine.count - count))
+        K.targets = lambda devices=None: ([], ["Unplugged"])
+        answer = engine.send(" (test)")
+        check("not even about a chosen speaker that is not connected",
+              (lines, answer, engine.count) == ([], None, count),
+              (lines, answer))
+        engine.stop.clear()
+        engine.send(" (test)")
+        check("which without quitting is a failed pulse as ever",
+              len(lines) == 1 and "Unplugged" in lines[0], lines)
     finally:
         engine.stop.clear()
         K.refresh_devices, K.targets, K.play, K.log = saved_k
@@ -1935,11 +1948,15 @@ def test_the_end_of_the_session_is_logged():
             if owner.value == os.getpid():
                 return hwnd
 
+    engine = K.ENGINE
     saved = (K.log, K.stop_crash_trace, K._ended)
+    saved_playing = engine.playing_from, engine.playing_span
     lines, disarmed = [], []
     thread = threading.Thread(target=K.watch_session_end, daemon=True)
     try:
         K.log, K._ended = lines.append, False
+        engine.playing_from = 0.0
+        engine.stop.clear()
         K.stop_crash_trace = lambda: disarmed.append(1)
         thread.start()
         until = time.monotonic() + 5
@@ -1957,7 +1974,10 @@ def test_the_end_of_the_session_is_logged():
         u32.SendMessageW(hwnd, K.WM_ENDSESSION, 1, K.ENDSESSION_CLOSEAPP)
         check("an installer's request is noted, but ends nothing",
               len(lines) == 1 and not lines[0].startswith("Ended")
-              and not disarmed, lines)
+              and not disarmed and not engine.stop.is_set(), lines)
+        engine.note("Pulse of a run that goes on")
+        check("a pulse is logged while the run goes on", len(lines) == 2,
+              lines)
         lines.clear()
         # As Windows sends it: the top bit makes the number negative.
         u32.SendMessageW(hwnd, K.WM_ENDSESSION, 1,
@@ -1968,11 +1988,374 @@ def test_the_end_of_the_session_is_logged():
         K.say_ended()
         check("and the usual ending does not add a second one",
               len(lines) == 1, lines)
+        check("no other pulse is started after it", engine.stop.is_set())
+        engine.note("Pulse that ended too late")
+        engine.trouble(OSError("the sound system is gone already"))
+        check("and nothing of the engine's follows the end",
+              len(lines) == 1, lines)
+
+        # The same in the middle of a pulse: its line will not come any more,
+        # so the last one says that it was on its way.
+        lines.clear()
+        K._ended = False
+        engine.playing_from, engine.playing_span = time.monotonic(), 2.5
+        u32.SendMessageW(hwnd, K.WM_ENDSESSION, 1, 0)
+        check("a pulse cut short by the shutdown is part of the last line",
+              lines == [K.session_end_line(0) + " A pulse was going out."],
+              lines)
     finally:
         K.log, K.stop_crash_trace, K._ended = saved
+        engine.playing_from, engine.playing_span = saved_playing
+        engine.error_items, engine.retries, engine.partly = [], 0, False
+        engine.stop.clear()
+        engine.wake.clear()
         if thread.ident:
             u32.PostThreadMessageW(thread.ident, 0x0012, 0, 0)      # WM_QUIT
             thread.join(5)
+
+
+def test_the_audio_library_can_come_back():
+    """A library that failed to start once must not stay down for good.
+
+    The real library is really stopped here, twice; only its start is made to
+    fail. What used to happen: after one failed start every later attempt
+    ended on stopping what was not running, and never got to the start.
+    """
+    print("the audio library is started again after it failed to")
+    engine, sd = K.ENGINE, K.sd
+    names = ("seen", "muted", "scanned_at", "layout", "gains", "error_items",
+             "retries", "last_at", "last_wall", "count", "partly",
+             "playing_span", "disagreement", "disagreed")
+    saved = {name: getattr(engine, name) for name in names}
+    saved_k = (sd._initialize, K.log, K.audio_layout, K.targets,
+               K.endpoint_state)
+    lines, real_start = [], sd._initialize
+
+    def refuses():
+        raise sd.PortAudioError("pretended: not now")
+    try:
+        K.log = lines.append
+        check("the library runs to begin with", sd._initialized == 1,
+              sd._initialized)
+        sd._initialize = refuses
+        got = [K.refresh_devices() for _ in range(3)]
+        check("a start that fails is reported", got == [False] * 3, got)
+        check("once in the log, not once per attempt", len(lines) == 1
+              and "not now" in lines[0], lines)
+        remembered = K._last_outputs
+        check("the window opens all the same, with the last list",
+              K.outputs_for_window() == remembered
+              and K.outputs_for_window() == remembered)
+        check("which the log says once as well", len(lines) == 2, lines)
+
+        # What the engine makes of it: the pulse fails, and once the library
+        # is back the speaker is pulsed as if it had just been plugged in.
+        K.audio_layout = lambda: (frozenset({"desk"}), "desk")
+        K.endpoint_state = lambda: (set(), set(), {})
+        engine.seen, engine.layout = {"desk"}, "settled before it went down"
+        failed = None
+        try:
+            engine.send(" (test)")
+        except Exception as error:
+            failed = error
+        check("a pulse without the library is an error, not a success",
+              isinstance(failed, sd.PortAudioError), failed)
+        sd._initialize = real_start
+        K.targets = lambda devices=None: ([{"name": "Desk", "index": 0}], [])
+        engine.scanned_at = 0.0
+        try:
+            got = engine.a_device_needs_a_pulse()
+        except sd.PortAudioError as error:
+            got = error
+        check("the next scan brings it back", sd._initialized == 1,
+              (sd._initialized, got))
+        check("and asks for a pulse at once, a cold one",
+              isinstance(got, tuple) and got[1] is True, got)
+        check("the log says that it runs again",
+              any("running again" in line for line in lines), lines)
+        check("and the outputs can be read", len(K.outputs()) >= 0)
+    finally:
+        (sd._initialize, K.log, K.audio_layout, K.targets,
+         K.endpoint_state) = saved_k
+        if not sd._initialized:
+            sd._initialize()
+        for name, value in saved.items():
+            setattr(engine, name, value)
+
+
+# Imports the app in a process of its own, with a library whose first starts
+# fail - the way it fails when Windows is not ready yet.
+WITHOUT_SOUND = """
+import sys
+sys.path.insert(0, sys.argv[1])
+failures = int(sys.argv[2])
+import _sounddevice
+real = _sounddevice.ffi
+class Library:
+    def __init__(self, lib):
+        self.lib = lib
+    def __getattr__(self, name):
+        if name == "Pa_Initialize":
+            return self.start
+        return getattr(self.lib, name)
+    def start(self):
+        global failures
+        if failures:
+            failures -= 1
+            return -9999
+        return self.lib.Pa_Initialize()
+class Ffi:
+    def __getattr__(self, name):
+        return getattr(real, name)
+    def dlopen(self, *args):
+        return Library(real.dlopen(*args))
+_sounddevice.ffi = Ffi()
+import keep_alive as K
+print("imported", K.sd._initialized, K.SOUND_START_ERROR is not None)
+print("restarted", K.refresh_devices(), len(K.outputs()) >= 0)
+
+import ctypes
+from ctypes import wintypes
+class Memory(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD),
+                ("sizes", ctypes.c_size_t * 8), ("private", ctypes.c_size_t)]
+memory = Memory(size=ctypes.sizeof(Memory))
+k32, psapi = ctypes.WinDLL("kernel32"), ctypes.WinDLL("psapi")
+k32.GetCurrentProcess.restype = wintypes.HANDLE
+psapi.GetProcessMemoryInfo.argtypes = [
+    wintypes.HANDLE, ctypes.POINTER(Memory), wintypes.DWORD]
+psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(memory),
+                           memory.size)
+print("reserved", memory.private // 2**20, "MB")
+"""
+
+
+def test_the_app_starts_without_the_audio_library():
+    print("the app starts even when the audio library does not")
+    windows = str(Path(K.__file__).resolve().parent)
+    # One failure: the import itself. Two: the second attempt as well, so the
+    # module comes up with the library down.
+    for failures, started in ((0, "imported 1 False"), (1, "imported 1 True"),
+                              (2, "imported 0 True")):
+        run = subprocess.run(
+            [sys.executable, "-c", WITHOUT_SOUND, windows, str(failures)],
+            capture_output=True, text=True, timeout=60,
+            env=dict(os.environ, DKSA_DATA_DIR=str(TEST_DATA)))
+        check(f"{failures} failed start(s): it is imported and then starts",
+              run.returncode == 0 and started in run.stdout
+              and "restarted True True" in run.stdout,
+              (run.returncode, run.stdout, run.stderr[-600:]))
+    # numpy takes about 21 MB per thread; on two cores the difference would
+    # be too small to tell apart from anything else.
+    if (os.cpu_count() or 1) >= 8:
+        reserved = int(run.stdout.split("reserved ")[1].split()[0])
+        check("and does not reserve memory for threads it never starts",
+              reserved < 120, f"{reserved} MB")
+
+
+def test_lists_that_never_agree():
+    """Two lists of outputs that differ for good must not bring the restarts
+    back - nor may that be decided about a device still on its way."""
+    print("outputs only one side lists: looked at again, but not for ever")
+    engine = K.ENGINE
+    saved = (engine.disagreement, engine.disagreed, K.log)
+    lines, limit = [], engine.DISAGREE_SCANS
+    layout = (frozenset({"desk", "ghost"}), "desk", (), True)
+    other = (frozenset({"desk", "guest"}), "desk", (), True)
+    try:
+        K.log = lines.append
+        engine.disagreement, engine.disagreed = None, 0
+        got = [engine.settled(layout, {"desk"}) for _ in range(limit - 1)]
+        check("not taken for lasting yet", got == [False] * (limit - 1)
+              and not lines, (got, lines))
+        check("another difference starts the count again",
+              [engine.settled(other, {"desk"}) for _ in range(limit - 1)]
+              == [False] * (limit - 1) and not lines, lines)
+        check("the same one long enough is taken as it is",
+              engine.settled(other, {"desk"}) is True)
+        check("and logged with the names", len(lines) == 1
+              and "Only Windows: guest" in lines[0]
+              and "Only the library: nothing" in lines[0], lines)
+        check("once", engine.settled(other, {"desk"}) is True
+              and len(lines) == 1, lines)
+        check("the same outputs are settled at the first look",
+              engine.settled(layout, {"desk", "ghost"}) is True)
+        check("and what was counted is forgotten",
+              engine.settled(other, {"desk"}) is False)
+    finally:
+        engine.disagreement, engine.disagreed, K.log = saved
+
+
+def test_quitting_by_hand_is_told_from_a_crash():
+    """Task Scheduler starts the app every few minutes in case it has died.
+    It must leave alone an app that runs, and one the user has closed."""
+    print("a scheduled start leaves a closed app closed")
+    saved = (startup.signed_in_at, startup.app_is_running, K.log)
+    lines, signed_in = [], [startup.signed_in_at()]
+    marker = startup.quit_marker(K.DATA)
+    try:
+        check("Windows says when the user signed in, and it was in the past",
+              signed_in[0] is not None and signed_in[0] / 1e7 - 11644473600
+              < time.time(), signed_in[0])
+        K.log = lines.append
+        startup.app_is_running = lambda: False
+        startup.signed_in_at = lambda: signed_in[0]
+        marker.unlink(missing_ok=True)
+        check("nothing runs and nobody closed it: there is work to do",
+              startup.nothing_to_do(K.DATA) is False)
+        K.quit_by_user("Quit by the user.")
+        check("closed by hand: nothing to do",
+              startup.nothing_to_do(K.DATA) is True)
+        check("the log has the user's line and no complaint",
+              lines == ["Quit by the user."], lines)
+        signed_in[0] += 1
+        check("after the next sign-in there is again",
+              startup.nothing_to_do(K.DATA) is False)
+        signed_in[0] = None
+        check("nor is it left down when Windows will not tell the time",
+              startup.nothing_to_do(K.DATA) is False)
+        K.quit_by_user("Quit by the user.")
+        check("not even when it would not at the time of quitting",
+              startup.nothing_to_do(K.DATA) is False)
+        marker.write_text("nonsense", encoding="utf-8")
+        check("a damaged note counts as none",
+              startup.nothing_to_do(K.DATA) is False)
+        startup.forget_the_quit(K.DATA)
+        startup.forget_the_quit(K.DATA)
+        check("and it can be thrown away, even twice", not marker.exists())
+        startup.app_is_running = lambda: True
+        check("a running app: nothing to do",
+              startup.nothing_to_do(K.DATA) is True)
+    finally:
+        startup.signed_in_at, startup.app_is_running, K.log = saved
+        marker.unlink(missing_ok=True)
+
+    # The lock, under a name of its own: the real one may belong to the app
+    # the user is running.
+    saved = startup.MUTEX_NAME, K._mutex, K.log
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CreateMutexW.argtypes = [wintypes.LPCVOID, wintypes.BOOL,
+                                 wintypes.LPCWSTR]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    try:
+        startup.MUTEX_NAME = f"DaKeepSpeakersAlive_test_{os.getpid()}"
+        K.log = lines.append
+        check("nobody holds the lock", not startup.app_is_running())
+        other = k32.CreateMutexW(None, False, startup.MUTEX_NAME)
+        check("somebody does", startup.app_is_running()
+              and K.already_running())
+        lines.clear()
+        started = time.monotonic()
+        check("a copy that is not quitting is not waited for",
+              K.wait_for_a_quitting_copy() is False
+              and time.monotonic() - started < 1 and not lines, lines)
+        startup.remember_the_quit(K.DATA)
+        threading.Timer(1.0, k32.CloseHandle, (other,)).start()
+        started = time.monotonic()
+        waited = K.wait_for_a_quitting_copy()
+        took = time.monotonic() - started
+        check("one that is quitting is, until it has ended",
+              waited is True and 0.8 < took < 5, (waited, round(took, 2)))
+        check("the lock now belongs to the new copy",
+              startup.app_is_running() and bool(K._mutex))
+        check("the log says what it was waiting for", len(lines) == 1
+              and "still quitting" in lines[0], lines)
+    finally:
+        if K._mutex and K._mutex != saved[1]:
+            k32.CloseHandle(K._mutex)
+        startup.MUTEX_NAME, K._mutex, K.log = saved
+        marker.unlink(missing_ok=True)
+
+    installer = (ROOT / "installer" / "installer.py").read_text(
+        encoding="utf-8")
+    check("the installer looks for the same lock",
+          f'MUTEX_NAME = "{startup.MUTEX_NAME}"' in installer)
+
+
+def test_the_task_brings_a_dead_app_back():
+    """The scheduled task, as it would be handed to Windows.
+
+    Where the repetition sits is the point: on the logon trigger it would only
+    begin at the next logon, and the task is always created after one.
+    """
+    print("the scheduled task looks after the app")
+    saved = K._quiet
+    tasks = []
+
+    def scheduler(command):
+        tasks.append(K.ET.fromstring(
+            Path(command.split('/XML "')[1].rstrip('"'))
+            .read_text(encoding="utf-16").split("?>", 1)[1]))
+        return True
+    try:
+        K._quiet = scheduler
+        before = K.datetime.now()
+        created = K._create_task()
+    finally:
+        K._quiet = saved
+    ns = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+    task = tasks[0]
+
+    def text(path):
+        found = task.find("/".join(ns + part for part in path.split("/")))
+        return None if found is None else found.text
+    check("the task was handed over", created is True)
+    check("it repeats every few minutes, on a trigger of its own",
+          text("Triggers/TimeTrigger/Repetition/Interval")
+          == f"PT{K.RESTART_CHECK_MIN}M"
+          and text("Triggers/LogonTrigger/Repetition/Interval") is None)
+    check("with no end", text("Triggers/TimeTrigger/Repetition/Duration")
+          is None and text("Triggers/TimeTrigger/EndBoundary") is None)
+    first = K.datetime.fromisoformat(
+        text("Triggers/TimeTrigger/StartBoundary"))
+    check("starting a few minutes from now",
+          0 < (first - before).total_seconds() < 60 * K.RESTART_CHECK_MIN + 5,
+          first)
+    check("and it still starts at logon",
+          text("Triggers/LogonTrigger/Enabled") == "true")
+    check("a second copy is never started next to its own",
+          text("Settings/MultipleInstancesPolicy") == "IgnoreNew")
+    check("the computer is not woken up for it",
+          text("Settings/WakeToRun") == "false")
+    arguments = text("Actions/Exec/Arguments")
+    check("the app is told who starts it",
+          arguments.endswith("--scheduled"), arguments)
+    check("and run from the sources, what to run",
+          arguments.startswith(f'"{K.HERE / "keep_alive.py"}" '), arguments)
+
+
+def test_a_superfluous_start_costs_nothing():
+    """The whole start, as Task Scheduler does it, while the app is running.
+
+    It must end before the audio and the window are even loaded, leave no
+    trace, and never show the "already running" message - twelve an hour.
+    """
+    print("a scheduled start that is not needed ends at once")
+    folder = Path(tempfile.mkdtemp(prefix="dksa-scheduled-"))
+    (folder / "sitecustomize.py").write_text(
+        "import startup\n"
+        "startup.app_is_running = lambda: True\n", encoding="utf-8")
+    data = folder / "data"
+    data.mkdir()
+    windows = Path(K.__file__).resolve().parent
+    try:
+        started = time.monotonic()
+        run = subprocess.run(
+            [sys.executable, "-X", "importtime", str(windows / "keep_alive.py"),
+             "--scheduled"], capture_output=True, text=True, timeout=60,
+            env=dict(os.environ, DKSA_DATA_DIR=str(data),
+                     PYTHONPATH=os.pathsep.join([str(folder), str(windows)])))
+        took = time.monotonic() - started
+        check("it ends by itself, without an error",
+              run.returncode == 0, (run.returncode, run.stderr[-400:]))
+        check("before anything heavy is loaded", "| numpy" not in run.stderr
+              and "sounddevice" not in run.stderr
+              and "startup" in run.stderr, f"{took:.1f} s")
+        check("and leaves nothing behind", list(data.iterdir()) == [],
+              list(data.iterdir()))
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def test_tests_have_a_data_folder_of_their_own():
@@ -3213,6 +3596,12 @@ def main():
                  test_the_window_does_not_wait_for_a_pulse,
                  test_a_pulse_to_several_outputs,
                  test_the_end_of_the_session_is_logged,
+                 test_the_audio_library_can_come_back,
+                 test_the_app_starts_without_the_audio_library,
+                 test_lists_that_never_agree,
+                 test_quitting_by_hand_is_told_from_a_crash,
+                 test_the_task_brings_a_dead_app_back,
+                 test_a_superfluous_start_costs_nothing,
                  test_tests_have_a_data_folder_of_their_own,
                  test_the_volume_correction,
                  test_one_endpoint_that_will_not_answer,

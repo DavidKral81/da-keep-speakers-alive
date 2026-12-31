@@ -137,7 +137,7 @@ def quitting_during_a_pulse():
                  (folder / "errors.txt").read_text(encoding="utf-8",
                                                    errors="replace")])
         for name, lines in logs.items():
-            assert any("could not be read yet" in line for line in lines), \
+            assert any("could not be read" in line for line in lines), \
                 (name, lines)
             assert any("play begins" in line for line in lines), (name, lines)
             assert sum("Ended" in line for line in lines) == 1, (name, lines)
@@ -475,6 +475,48 @@ def main():
                 K.refresh_devices = real
         step("reloading during a pulse waits without freezing the window",
              reload_during_a_pulse)
+
+        def reload_outlives_the_window():
+            # Asked for during a pulse, and the window closed - or rebuilt in
+            # another language - before the pulse was over.
+            real, reloaded = K.refresh_devices, []
+            K.refresh_devices = lambda: reloaded.append(1) or real()
+
+            def let_it_run(seconds):
+                until = time.monotonic() + seconds
+                while time.monotonic() < until:
+                    root.update()
+                    time.sleep(0.02)
+            try:
+                for name, meanwhile in (
+                        ("closed", settings.close),
+                        ("language", lambda: settings._change_language(
+                            "en" if K.texts.language() == "cs" else "cs"))):
+                    reloaded.clear()
+                    settings.open()
+                    taken, let_go = threading.Event(), threading.Event()
+
+                    def hold():
+                        with K.AUDIO_LOCK:
+                            taken.set()
+                            let_go.wait(20)
+                    other = threading.Thread(target=hold, daemon=True)
+                    other.start()
+                    assert taken.wait(5)
+                    settings._rescan()
+                    meanwhile()
+                    let_go.set()
+                    other.join(5)
+                    let_it_run(1.5)
+                    assert reloaded == [1], \
+                        f"{name}: re-read {len(reloaded)} times"
+            finally:
+                K.refresh_devices = real
+                settings.open()
+                if K.texts.language() != "cs":
+                    settings._change_language("cs")
+        step("the list is reloaded even when the window is closed meanwhile",
+             reload_outlives_the_window)
         step("quitting lets the pulse finish, but not for ever",
              quitting_during_a_pulse)
 

@@ -28,6 +28,7 @@ the session, so "works while the screen is locked" is satisfied anyway.
 import ctypes
 import faulthandler
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -39,23 +40,85 @@ import time
 import tkinter as tk
 import traceback
 from ctypes import wintypes
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 
-import numpy as np
-import sounddevice as sd
-from PIL import Image, ImageDraw
-import pystray
-
-import marks
-import texts
-from texts import t as tx
-from texts import en as tx_en      # for the log, which stays English
-from version import VERSION, PROJECT_URL
+import startup
 
 APP_NAME = "Da Keep Speakers Alive"
+
+HERE = Path(__file__).resolve().parent
+
+# Where the data belongs (settings, log):
+#   - run from source    -> next to the script, so everything stays together
+#   - installed copy     -> into the user profile, because the program folder
+#     is not a place to write into
+#   - the tests          -> wherever DKSA_DATA_DIR says. Read from the sources
+#     only, and it has to be set before the import: load_cfg() runs during it
+#     and may already write a file.
+if getattr(sys, "frozen", False):
+    DATA = Path(os.environ.get("APPDATA", HERE)) / APP_NAME
+    DATA.mkdir(parents=True, exist_ok=True)
+    PROGRAM = Path(sys.executable).resolve().parent
+else:
+    DATA = Path(os.environ.get("DKSA_DATA_DIR") or HERE)
+    PROGRAM = HERE
+
+# Started by Task Scheduler, which does it every few minutes in case the app
+# has died. Settled here, above the imports below: they take most of the time
+# a start needs, and nearly every one of these starts ends on this line.
+SCHEDULED = "--scheduled" in sys.argv
+if __name__ == "__main__" and SCHEDULED and startup.nothing_to_do(DATA):
+    sys.exit(0)
+
+# numpy reserves working memory for a thread per processor core the moment it
+# is loaded - half a gigabyte on a 24-thread machine, for an app that computes
+# one short sine wave. It has to be told before the import. Measured: 512 MB
+# reserved without this line, 30 MB with it.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import numpy as np                                      # noqa: E402
+from PIL import Image, ImageDraw                        # noqa: E402
+import pystray                                          # noqa: E402
+
+import marks                                            # noqa: E402
+import texts                                            # noqa: E402
+from texts import t as tx                               # noqa: E402
+from texts import en as tx_en      # noqa: E402 - for the log, always English
+from version import VERSION, PROJECT_URL                # noqa: E402
+
+
+def _load_sounddevice():
+    """(the sounddevice module, why the audio library did not start or None).
+
+    Importing the module starts the library as its very last step, and when
+    that failed - Windows still busy signing the user in, say - the import
+    failed with it and the app was gone before it could show or log a thing.
+    The module is complete by then, so it is kept: refresh_devices() starts
+    the library as soon as Windows lets it.
+    """
+    try:
+        import sounddevice
+        return sounddevice, None
+    except ImportError:
+        raise                       # really missing: nothing to wait for
+    except Exception as error:      # PortAudioError, from its last line
+        first = error
+    spec = importlib.util.find_spec("sounddevice")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["sounddevice"] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        if not hasattr(module, "_exit_handler"):
+            del sys.modules["sounddevice"]
+            raise                   # it broke earlier than at the last step
+    return module, first
+
+
+sd, SOUND_START_ERROR = _load_sounddevice()
 
 # A console on a Czech Windows is cp1250, and "Sluchátka (ØMNI USB+)" does
 # not fit in it: print() then raises UnicodeEncodeError instead of printing.
@@ -75,23 +138,6 @@ for _stream in (sys.stdout, sys.stderr):
         # (sys.stdout is None), and a redirected pipe may refuse - neither is
         # worth stopping for, since the only thing lost is nicer console text.
         pass
-
-HERE = Path(__file__).resolve().parent
-
-# Where the data belongs (settings, log):
-#   - run from source    -> next to the script, so everything stays together
-#   - installed copy     -> into the user profile, because the program folder
-#     is not a place to write into
-#   - the tests          -> wherever DKSA_DATA_DIR says. Read from the sources
-#     only, and it has to be set before the import: load_cfg() runs during it
-#     and may already write a file.
-if getattr(sys, "frozen", False):
-    DATA = Path(os.environ.get("APPDATA", HERE)) / APP_NAME
-    DATA.mkdir(parents=True, exist_ok=True)
-    PROGRAM = Path(sys.executable).resolve().parent
-else:
-    DATA = Path(os.environ.get("DKSA_DATA_DIR") or HERE)
-    PROGRAM = HERE
 
 CFG_PATH = DATA / "config.json"
 LOG_PATH = DATA / "keep_alive.log"
@@ -235,6 +281,7 @@ texts.set_language(CFG.get("language", "cs"))
 #   --pulse         send one pulse to the configured devices and quit
 #   --quit-after N  quit on its own after N seconds (for the tests)
 #   --no-dialog     never show a message box (for the tests)
+#   --scheduled     started by Task Scheduler, see the top of this file
 SHOW_AT_START = "--show" in sys.argv
 PULSE_ONLY = "--pulse" in sys.argv
 NO_DIALOG = "--no-dialog" in sys.argv
@@ -692,16 +739,31 @@ HOSTAPI = "Windows WASAPI"
 AUDIO_LOCK = threading.RLock()
 
 
+_library_trouble = None             # so one fault is not logged every scan
+
+
 def refresh_devices():
-    """Re-read the device list from Windows. Returns True when it worked."""
+    """Re-read the device list from Windows. Returns True when it worked, and
+    False when the audio library is down - the next call then starts it."""
+    global _library_trouble
     with AUDIO_LOCK:
         try:
-            sd._terminate()
+            # Only what runs can be stopped. A restart that got stuck half way
+            # leaves the library down, and stopping it once more is an error:
+            # that used to end every later attempt before it reached the start
+            # below, so the app stayed silent until it was restarted.
+            if sd._initialized:
+                sd._terminate()
             sd._initialize()
-            return True
-        except Exception as error:      # PortAudio failing to restart
-            log(f"Could not re-read the device list: {error}")
+        except Exception as error:
+            if str(error) != _library_trouble:
+                _library_trouble = str(error)
+                log(f"Could not re-read the device list: {error}")
             return False
+        if _library_trouble is not None:
+            _library_trouble = None
+            log("The audio library is running again.")
+        return True
 
 
 def _hostapi_index():
@@ -714,6 +776,7 @@ def _hostapi_index():
 # The list as it was last read, by whoever read it, and which output was the
 # default - see outputs_for_window(). Replaced whole, never changed in place.
 _last_outputs = ([], None)
+_outputs_trouble = None
 
 
 def read_outputs():
@@ -731,10 +794,19 @@ def outputs_for_window():
     has been seen to take minutes on a machine that was struggling. The window
     waiting for that lock is a window that does not respond. So it waits a
     moment only, and then goes by the list as it was last read.
+
+    Nor can a library that is down take the window with it. The engine keeps
+    starting it and shows what is wrong; here the last list has to do.
     """
+    global _outputs_trouble
     if AUDIO_LOCK.acquire(timeout=0.2):
         try:
             read_outputs()
+            _outputs_trouble = None
+        except Exception as error:      # whatever the sound system throws
+            if str(error) != _outputs_trouble:
+                _outputs_trouble = str(error)
+                log(f"The list of outputs could not be read: {error}")
         finally:
             AUDIO_LOCK.release()
     return _last_outputs
@@ -1566,6 +1638,10 @@ class Engine(threading.Thread):
     # different set of outputs, so most scans cost the reading alone.
     SCAN_S = 10
 
+    # After how many scans in a row a disagreement between the two lists of
+    # outputs is taken as lasting - see a_device_needs_a_pulse().
+    DISAGREE_SCANS = 6
+
     # How long quitting waits for the pulse that is going out. One output takes
     # up to 4 s, and right after a wake-up opening it alone took another 5; the
     # outputs after it are skipped. The window and the icon are gone by then.
@@ -1647,6 +1723,10 @@ class Engine(threading.Thread):
         # What audio_layout() and the choice of speakers looked like when the
         # scan last re-read the list. None = re-read it next time.
         self.layout = None
+        # The disagreement between Windows' list of outputs and the library's
+        # that the last scans found, and how many of them in a row.
+        self.disagreement = None
+        self.disagreed = 0
 
     # --- what the window and the tray ask about ------------------------
 
@@ -1761,8 +1841,28 @@ class Engine(threading.Thread):
         with AUDIO_LOCK:
             return self._send(reason)
 
+    def reread_devices(self):
+        """refresh_devices(), noting when no output can be reached at all.
+
+        Everything counts as unplugged then: the scan looks again until the
+        library is back, and each speaker gets its pulse as a new arrival -
+        at once, not whenever the interval happens to run out.
+        """
+        if refresh_devices():
+            return True
+        self.layout, self.seen = None, set()
+        return False
+
+    def note(self, line):
+        """log(), unless the end of the run is already in there. Windows can
+        end the session in the middle of a pulse, and its line would then
+        follow the "Ended" that closes the run."""
+        with _LOG_LOCK:
+            if not _ended:
+                log(line)
+
     def _send(self, reason):
-        refresh_devices()
+        self.reread_devices()
         chosen, missing = targets(read_outputs())
         # The list has just been read, so the watch for newly plugged-in
         # devices starts again from here. Without this, a device that arrived
@@ -1812,10 +1912,13 @@ class Engine(threading.Thread):
         raised = []
         # (opening, writing, latency) per device that played - see play().
         measured = []
+        skipped = []
         try:
-            for device in chosen:
+            for position, device in enumerate(chosen):
                 if self.stop.is_set():
-                    break           # quitting: finish one output, start no more
+                    # quitting: finish one output, start no more
+                    skipped = [one["name"] for one in chosen[position:]]
+                    break
                 amp = asked
                 if CFG.get("amp_correction", False):
                     # Per device, not once for the pulse: the volume slider is
@@ -1836,8 +1939,11 @@ class Engine(threading.Thread):
                 except Exception as error:      # PortAudioError and friends
                     problems.append(("err_play", {"name": device["name"],
                                                   "error": error}))
-            if self.stop.is_set() and not played and not problems:
-                return None         # nothing went out, so nothing to record
+            if self.stop.is_set() and len(skipped) == len(chosen):
+                # Not even tried, so nothing to record. That includes a chosen
+                # speaker which is not connected: with the app on its way out
+                # it is no failed pulse.
+                return None
             # A collision is only kept for a device this pulse still asked
             # gain_for() about. With the correction off, or the speaker no
             # longer chosen, nothing would ever clear it from the window.
@@ -1892,13 +1998,16 @@ class Engine(threading.Thread):
                 settings += (f" [open {opening:.2f} s, write {writing:.2f} s,"
                              f" latency {shown} s]")
             trouble = "; ".join(tx_en(key, **kw) for key, kw in problems)
+            left_out = (f" | quitting, not sent to: {', '.join(skipped)}"
+                        if skipped else "")
             if self.partly:
-                log(f"Pulse{reason} -> {', '.join(played)} {settings}"
-                    f" | problems: {trouble}")
+                self.note(f"Pulse{reason} -> {', '.join(played)} {settings}"
+                          f" | problems: {trouble}{left_out}")
             elif problems:
-                log(f"Pulse{reason}: {trouble}")
+                self.note(f"Pulse{reason}: {trouble}{left_out}")
             else:
-                log(f"Pulse{reason} -> {', '.join(played)} {settings}")
+                self.note(f"Pulse{reason} -> {', '.join(played)} {settings}"
+                          f"{left_out}")
         finally:
             # Cleared only here, with the record of the pulse already complete:
             # the bar asks error_text() the moment it stops moving, and would
@@ -2026,15 +2135,12 @@ class Engine(threading.Thread):
                        bool(CFG.get("use_default_device", True)))
         if layout is None or self.seen is None or layout != self.layout:
             with AUDIO_LOCK:
-                worked = refresh_devices()
+                worked = self.reread_devices()
                 devices = read_outputs()
                 here = {_key(device["name"]) for device in targets(devices)[0]}
-            # Taken as settled only when both sides list the same outputs. A
-            # device Windows already knows and PortAudio does not yet - or the
-            # other way round - is looked at again next time.
             settled = (worked and layout is not None and
-                       {_plain(device["name"]) for device in devices}
-                       == layout[0])
+                       self.settled(layout, {_plain(device["name"])
+                                             for device in devices}))
             self.layout = layout if settled else None
         else:
             here = set(self.seen)
@@ -2067,6 +2173,36 @@ class Engine(threading.Thread):
             # just started, so there is nothing for a second pulse to catch.
             return " (a device is audible again)", False
         return None
+
+    def settled(self, layout, listed):
+        """Is there no need to read the list again until Windows reports a
+        change? `listed` is what the audio library names, `layout` what
+        audio_layout() does.
+
+        Only when both name the same outputs. A device Windows already knows
+        and the library does not yet - or the other way round - is looked at
+        again next time.
+
+        But not for ever: where the two never agree, that would restart the
+        library every SCAN_S again, which is what audio_layout() is there to
+        avoid. The same disagreement DISAGREE_SCANS times in a row is a
+        property of the machine, not a device on its way - said once, and
+        taken as it is. A pulse re-reads the list in any case.
+        """
+        if listed == layout[0]:
+            self.disagreement, self.disagreed = None, 0
+            return True
+        found = (layout, frozenset(listed))
+        self.disagreed = self.disagreed + 1 if found == self.disagreement else 1
+        self.disagreement = found
+        if self.disagreed == self.DISAGREE_SCANS:
+            def names(some):
+                return ", ".join(sorted(some)) or "nothing"
+            log("Windows and the audio library do not list the same outputs. "
+                f"Only Windows: {names(layout[0] - listed)}. Only the library: "
+                f"{names(listed - layout[0])}. The list is read again when "
+                "Windows reports a change and before every pulse.")
+        return self.disagreed >= self.DISAGREE_SCANS
 
     def note_the_mute(self, present):
         """Update the mute watch for `present`. Returns what it held before.
@@ -2125,7 +2261,7 @@ class Engine(threading.Thread):
         text = f"{type(error).__name__}: {error}"
         item = ("err_engine", {"error": text})
         if self.error_items != [item]:
-            log(f"Engine error: {text}")
+            self.note(f"Engine error: {text}")
         self.error_items = [item]
         self.partly = False
         self.retries = min(self.retries + 1, len(self.RETRY_STEPS) + 1)
@@ -2264,6 +2400,7 @@ ENGINE = Engine()
 # ------------------------------------------------------- start at logon
 
 TASK_NAME = APP_NAME
+RESTART_CHECK_MIN = 5    # how often the task makes sure the app is running
 _autostart = None        # remembered state, so schtasks is not run over and over
 _autostart_at = 0.0
 
@@ -2301,8 +2438,16 @@ def _create_task():
     REMOVAL of the limit after which Windows kills the task on its own
     (3 days by default) - that can only be set this way.
 
-    WakeToRun stays false and there is no time trigger at all: this app must
-    never be a reason for the computer to wake up.
+    WakeToRun stays false: this app must never be a reason for the computer to
+    wake up.
+
+    The second trigger starts the app again every few minutes. The restart
+    after a crash covers only a copy the task itself started; one started by
+    the installer or by hand is unknown to it, and once crashed it stayed down
+    for hours. A trigger of its own, because a repetition hung on the logon
+    trigger only begins at the NEXT logon - and the task is always created
+    after one. Starts that find the app running, or quit by the user, end at
+    once - see startup.py.
 
     The logon trigger carries NO delay. It used to wait 30 seconds, which is
     30 seconds of silence at every logon - and the speakers have been asleep
@@ -2312,6 +2457,9 @@ def _create_task():
     seconds now (see Engine.RETRY_STEPS) instead of a whole interval later.
     """
     program, arguments = _launch_parts()
+    arguments = (f'"{arguments}" ' if arguments else "") + "--scheduled"
+    first_check = (datetime.now() + timedelta(minutes=RESTART_CHECK_MIN)
+                   ).strftime("%Y-%m-%dT%H:%M:%S")
     user = (os.environ.get("USERDOMAIN", "") + "\\"
             + os.environ.get("USERNAME", "")).strip("\\")
     e = xml_escape
@@ -2325,6 +2473,14 @@ def _create_task():
       <Enabled>true</Enabled>
       <UserId>{e(user)}</UserId>
     </LogonTrigger>
+    <TimeTrigger>
+      <Enabled>true</Enabled>
+      <StartBoundary>{first_check}</StartBoundary>
+      <Repetition>
+        <Interval>PT{RESTART_CHECK_MIN}M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+    </TimeTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
@@ -2361,7 +2517,7 @@ def _create_task():
   <Actions Context="Author">
     <Exec>
       <Command>{e(program)}</Command>
-      <Arguments>{e('"' + arguments + '"') if arguments else ''}</Arguments>
+      <Arguments>{e(arguments)}</Arguments>
       <WorkingDirectory>{e(str(HERE))}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -2468,12 +2624,59 @@ def already_running():
     no 'Global\\' prefix, so it applies within the logged-in user.
     """
     global _mutex
-    k32 = ctypes.windll.kernel32
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateMutexW.restype = wintypes.HANDLE
     k32.CreateMutexW.argtypes = [wintypes.LPCVOID, wintypes.BOOL,
                                  wintypes.LPCWSTR]
-    _mutex = k32.CreateMutexW(None, False, "DaKeepSpeakersAlive_single_instance")
-    return k32.GetLastError() == ERROR_ALREADY_EXISTS
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k32.CreateMutexW(None, False, startup.MUTEX_NAME)
+    if ctypes.get_last_error() in (ERROR_ALREADY_EXISTS,
+                                   startup.ERROR_ACCESS_DENIED):
+        if handle:
+            # Not kept: the lock exists while anybody holds a handle to it, so
+            # this one would go on reporting a copy that has long ended.
+            k32.CloseHandle(handle)
+        return True
+    _mutex = handle
+    return False
+
+
+def wait_for_a_quitting_copy():
+    """Another copy is running. True when it was just quitting and is gone now.
+
+    Quitting lets a pulse finish, so the old copy can live for seconds after
+    its icon has disappeared. Starting the app again in that moment used to be
+    answered by "already running" - about an app the user had just closed.
+    """
+    marker = startup.quit_marker(DATA)
+    if not marker.exists():
+        return False
+    log("The previous copy is still quitting - waiting for it to end.")
+    until = time.monotonic() + Engine.QUIT_WAIT_S + 5
+    # Without the marker the wait is over as well: somebody else was faster.
+    while time.monotonic() < until and marker.exists():
+        time.sleep(0.25)
+        if not already_running():
+            return True
+    return False
+
+
+def just_signed_in():
+    """Is a scheduled start the one at logon, not one after the app has died?"""
+    at = startup.signed_in_at()
+    if at is None:
+        return False
+    return 0 <= time.time() * 1e7 + 116444736000000000 - at < 180 * 1e7
+
+
+def quit_by_user(line):
+    """The user closes the app, from the window or from the icon."""
+    log(line)
+    try:
+        startup.remember_the_quit(DATA)
+    except OSError as error:
+        log("Task Scheduler may start the app again, the note that it was "
+            f"quit could not be written: {error}")
 
 
 _data_mutexes = {}       # mutex name -> handle, held for the process's life
@@ -2583,7 +2786,14 @@ def watch_session_end():
                 # end of the run, just the reason if one follows.
                 log("An installer asked Windows to close the app.")
             else:
-                say_ended(session_end_line(flags))
+                # The end first: Windows may be gone before a pulse is. The
+                # engine starts no other, and one still going out is part of
+                # this line, because its own may not follow it any more.
+                cut_short = ENGINE.playing() is not None
+                say_ended(session_end_line(flags)
+                          + (" A pulse was going out." if cut_short else ""))
+                ENGINE.stop.set()
+                ENGINE.wake.set()
             return 0
         return u32.DefWindowProcW(hwnd, message, wparam, lparam)
 
@@ -2861,14 +3071,16 @@ class Settings:
         if self.win is None:
             return
         self._remember_window()
-        for handle in (self.ticker, self.anim, self.rescan):
+        for handle in (self.ticker, self.anim):
             if handle is None:
                 continue
             try:
                 self.win.after_cancel(handle)
             except tk.TclError:
                 pass        # window already gone - the callback went with it
-        self.ticker = self.anim = self.rescan = None
+        # Not self.rescan: the user asked for the list to be read again, and
+        # closing the window or switching its language takes nothing back.
+        self.ticker = self.anim = None
         self.win.destroy()
         self.win = None
 
@@ -3414,20 +3626,20 @@ class Settings:
 
     def _rescan(self):
         """Read the list again. While a pulse is going out it has to wait its
-        turn, and it does so without blocking the window: it asks again."""
-        if self.win is None or not self.win.winfo_exists():
-            return
+        turn, and it does so without blocking the window: it asks again. On
+        the root, not on the window, which may be gone by then."""
         if self.rescan is not None:
-            self.win.after_cancel(self.rescan)      # clicked twice
+            self.root.after_cancel(self.rescan)     # clicked twice
             self.rescan = None
         if not AUDIO_LOCK.acquire(timeout=0.1):
-            self.rescan = self.win.after(500, self._rescan)
+            self.rescan = self.root.after(500, self._rescan)
             return
         try:
             refresh_devices()
         finally:
             AUDIO_LOCK.release()
-        self._fill_devices()
+        if self.win is not None and self.win.winfo_exists():
+            self._fill_devices()
 
     def _pulse_now(self):
         ENGINE.request_pulse()
@@ -3535,7 +3747,7 @@ class Settings:
         self._open(LOG_PATH, "warn_log_open")
 
     def _quit(self):
-        log("Quit by the user.")
+        quit_by_user("Quit by the user.")
         self.root.quit()
 
     # --- live status ------------------------------------------------------
@@ -3795,7 +4007,7 @@ class TrayIcon:
             self.root.after(0, self.settings.open)
 
         def quit_app(icon, item):
-            log("Quit from the tray icon.")
+            quit_by_user("Quit from the tray icon.")
             self.root.after(0, self.root.quit)
 
         pause_menu = pystray.Menu(
@@ -3917,13 +4129,23 @@ def main():
         error = ENGINE.send(" (--pulse)")
         return 1 if error else 0
 
+    waited = False
     if not CRASH and already_running():
-        log("The app is already running - not starting a second instance.")
-        if not NO_DIALOG:
-            user32.MessageBoxW(0, tx("msg_already_running"), APP_NAME, 0x40)
-        return 0
+        if SCHEDULED:
+            return 0        # started a moment after the check at the top
+        waited = wait_for_a_quitting_copy()
+        if not waited:
+            log("The app is already running - not starting a second instance.")
+            if not NO_DIALOG:
+                user32.MessageBoxW(0, tx("msg_already_running"), APP_NAME, 0x40)
+            return 0
 
     in_use = data_folder_in_use()
+    # The copy waited for lets go of its two locks one after the other.
+    until = time.monotonic() + (2 if waited else 0)
+    while in_use and time.monotonic() < until:
+        time.sleep(0.1)
+        in_use = data_folder_in_use()
     if CRASH and in_use is not False:
         # Not a word into that log: it belongs to the copy already running
         # (most likely the installed app), and a test leaves it alone.
@@ -3936,6 +4158,18 @@ def main():
     log("=" * 50)
     log(f"Start. Every {CFG['interval_s']} s: {CFG['freq_hz']} Hz, "
         f"{CFG['amp_percent']} %, {CFG['duration_s']} s.")
+    if SCHEDULED:
+        log("Started by Task Scheduler" + (
+            "." if just_signed_in() else ": the app was not running."))
+    if SOUND_START_ERROR is not None:
+        log("The audio library did not start at the first attempt: "
+            f"{SOUND_START_ERROR}")
+    if not CRASH:
+        try:
+            startup.forget_the_quit(DATA)
+        except OSError as error:
+            log("Task Scheduler will not restart the app after a crash, the "
+                f"note that it was quit could not be deleted: {error}")
     start_crash_trace()
 
     root = tk.Tk()
@@ -3944,13 +4178,9 @@ def main():
     settings = Settings(root)
     tray = TrayIcon(root, settings)
     settings.tray = tray
-    try:
-        # So the window has a list even if the first pulse gets stuck opening
-        # its output.
-        outputs_for_window()
-    except Exception as error:
-        # No reason not to start: the engine asks again and reports it.
-        log(f"The list of outputs could not be read yet: {error}")
+    # So the window has a list even if the first pulse gets stuck opening its
+    # output.
+    outputs_for_window()
     tray.start()
     threading.Thread(target=watch_session_end, name="session-end",
                      daemon=True).start()

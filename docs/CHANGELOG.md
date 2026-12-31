@@ -20,6 +20,21 @@ Earlier versions are described in the notes of each
 - At most 20 different unhandled errors are written per run, each block whole
   even when several threads fail at once. A test copy started with `--crash`
   sends no pulse on request and leaves the logon task alone.
+- Looking for newly connected speakers no longer restarts the audio library
+  every ten seconds, only when Windows reports a change. The library once
+  crashed the app during such a restart.
+- The repeats in the first minute start 15 s apart again; with the silence
+  around the pulse it had become about 18 s.
+- The window no longer freezes while an output takes long to open: it shows
+  the last known list, and reloading the list waits for the pulse to end.
+- Quitting lets a pulse that is going out finish instead of cutting it off.
+- With several speakers selected, reloading the list in the middle of a pulse
+  can no longer send the rest of it to a different output.
+- Signing out of Windows and shutting it down are written into the log as the
+  end of the run, so they no longer look like a crash.
+- Developers: the tests keep their settings and log out of the source folder
+  (`DKSA_DATA_DIR`, read only when run from the sources), and
+  `tests\test_crash.py` says NOT CHECKED where Windows records no crashes.
 - Developers: `tests\test_crash.py` crashes a copy of the build every possible
   way and checks its log; `--crash` (only together with `--no-dialog` and
   `--quit-after`) is the switch it uses.

@@ -136,7 +136,8 @@ KTERÉ REPRODUKTORY UDRŽOVAT
         volba drží dál. Zařízení, které zrovna není připojené,
         zůstane v seznamu s poznámkou "není připojené".
     Načíst seznam zařízení znovu
-        Když jsi zrovna něco zapojil a není to vidět.
+        Když jsi zrovna něco zapojil a není to vidět. Během impulzu
+        se seznam načte, až impulz doběhne.
 
 JAK ČASTO POSÍLAT IMPULZ
     30 sekund až 15 minut, výchozí 3 minuty. Interval musí být
@@ -236,7 +237,9 @@ ODKAZY DOLE V OKNĚ
     Aplikace se sama na internet neptá na nic — stránku otevře
     prohlížeč, až když na odkaz klikneš.
 
-Úplně dole je tlačítko "Ukončit aplikaci".
+Úplně dole je tlačítko "Ukončit aplikaci". Když zrovna odchází
+impulz, aplikace ho nechá doznít a skončí až po něm, obvykle do
+tří sekund.
 
 
 
@@ -481,8 +484,11 @@ keep_alive.log (kde leží, je v oddílu 10). Log je vždy anglicky.
       účtu Windows maskuje. Když se to opakuje, nahlas to na stránce
       projektu i s těmito řádky — předtím si je přečti.
       Záznam Windows čte jen nainstalovaná aplikace.
-      Restart, odhlášení ani vypnutí Windows pád není: log pak jen
-      má „Start.“ bez „Ended.“ před ním.
+      Restart, odhlášení ani vypnutí Windows pád není: běh pak
+      v logu končí řádkem „Ended: the user is signing out of
+      Windows.“ nebo „Ended: Windows is shutting down or
+      restarting.“ Bez konce zůstane jen běh, který přerušil pád,
+      výpadek proudu nebo násilné ukončení.
 
   „The crash record could not be set up ...“
       Do crash-trace.txt v datové složce nejde zapisovat. Aplikace

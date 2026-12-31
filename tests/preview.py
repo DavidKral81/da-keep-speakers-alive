@@ -26,6 +26,7 @@ The images land in _output\\ next to the project.
 """
 
 import ctypes
+import os
 import sys
 import tempfile
 import time
@@ -38,6 +39,12 @@ from PIL import Image
 
 # the app lives one level up in windows\
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "windows"))
+
+# Before the import - see test_logic.py.
+TEST_DATA = Path(tempfile.gettempdir()) / "da-keep-speakers-alive-test-data"
+TEST_DATA.mkdir(exist_ok=True)
+(TEST_DATA / "config.json").unlink(missing_ok=True)
+os.environ["DKSA_DATA_DIR"] = str(TEST_DATA)
 
 import keep_alive as K                                  # noqa: E402
 

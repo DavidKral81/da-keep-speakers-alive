@@ -82,12 +82,15 @@ HERE = Path(__file__).resolve().parent
 #   - run from source    -> next to the script, so everything stays together
 #   - installed copy     -> into the user profile, because the program folder
 #     is not a place to write into
+#   - the tests          -> wherever DKSA_DATA_DIR says. Read from the sources
+#     only, and it has to be set before the import: load_cfg() runs during it
+#     and may already write a file.
 if getattr(sys, "frozen", False):
     DATA = Path(os.environ.get("APPDATA", HERE)) / APP_NAME
     DATA.mkdir(parents=True, exist_ok=True)
     PROGRAM = Path(sys.executable).resolve().parent
 else:
-    DATA = HERE
+    DATA = Path(os.environ.get("DKSA_DATA_DIR") or HERE)
     PROGRAM = HERE
 
 CFG_PATH = DATA / "config.json"
@@ -500,6 +503,25 @@ def _trace_trouble(error):
     log(texts.en("warn_trace", error=str(error)))
 
 
+_ended = False
+
+
+def say_ended(line="Ended."):
+    """Close the run in the log - once, whichever way it ends.
+
+    Two threads can get here: the main one after the user quits, and the one
+    listening for the end of the Windows session. Signing out makes both of
+    them arrive, and one run must not end twice in the log.
+    """
+    global _ended
+    with _LOG_LOCK:
+        if _ended:
+            return
+        _ended = True
+        stop_crash_trace()
+        log(line)
+
+
 def stop_crash_trace():
     """A clean end: disarm and leave the file empty for the next start."""
     global _trace_file
@@ -681,6 +703,28 @@ def _hostapi_index():
     return None
 
 
+# The list as the window last got it, and which output was the default - see
+# outputs_for_window(). Replaced whole, never changed in place.
+_last_outputs = ([], None)
+
+
+def outputs_for_window():
+    """(outputs, index of the default one) without ever holding up the window.
+
+    The engine keeps the lock for the whole of a pulse, and opening an output
+    has been seen to take minutes on a machine that was struggling. The window
+    waiting for that lock is a window that does not respond. So it waits a
+    moment only, and then goes by the list as it was last read.
+    """
+    global _last_outputs
+    if AUDIO_LOCK.acquire(timeout=0.2):
+        try:
+            _last_outputs = (outputs(), default_output())
+        finally:
+            AUDIO_LOCK.release()
+    return _last_outputs
+
+
 def outputs():
     """Every usable WASAPI output as a dict - what the window lists.
 
@@ -825,6 +869,8 @@ _S_FALSE = 1
 _CLSCTX_ALL = 23
 _COINIT_MULTITHREADED = 0
 _E_RENDER = 0                       # EDataFlow: outputs, not microphones
+_E_MULTIMEDIA = 1                   # ERole
+_E_NOTFOUND = 0x80070490
 _DEVICE_STATE_ACTIVE = 0x1
 _STGM_READ = 0
 _VT_LPWSTR = 31
@@ -1055,6 +1101,60 @@ def _read_endpoints():
             _release(collection)
     finally:
         _release(enumerator)
+
+
+def _default_endpoint():
+    """Full name of the output Windows plays through, None when there is none.
+    Raises on any other failure."""
+    enumerator = ctypes.c_void_p()
+    result = _ole32.CoCreateInstance(
+        ctypes.byref(_CLSID_ENUMERATOR), None, _CLSCTX_ALL,
+        ctypes.byref(_IID_ENUMERATOR), ctypes.byref(enumerator))
+    if result != _S_OK:
+        raise OSError(f"no device enumerator: 0x{result & 0xFFFFFFFF:08x}")
+    try:
+        device = ctypes.c_void_p()
+        result = _slot(enumerator, 4, ctypes.c_long,
+                       (ctypes.c_int, ctypes.c_int,
+                        ctypes.POINTER(ctypes.c_void_p)))(
+            enumerator, _E_RENDER, _E_MULTIMEDIA,
+            ctypes.byref(device))                    # GetDefaultAudioEndpoint
+        if result & 0xFFFFFFFF == _E_NOTFOUND:
+            return None                              # no output at all
+        if result != _S_OK:
+            raise OSError(f"Core Audio call 4: 0x{result & 0xFFFFFFFF:08x}")
+        try:
+            return _plain(_friendly_name(device))
+        finally:
+            _release(device)
+    finally:
+        _release(enumerator)
+
+
+def audio_layout():
+    """(names of the active outputs, name of the default one) straight from
+    Windows, or None when it would not say.
+
+    What the engine compares to find out whether the device list has to be
+    read again. PortAudio can only do that by being restarted, and doing it
+    every SCAN_S meant thousands of restarts a day - one of them ended the
+    whole process with a stack overflow inside the audio library. Asking
+    Windows restarts nothing.
+    """
+    answer = endpoint_state()
+    if answer is None:
+        return None
+    started = _ole32.CoInitializeEx(None, _COINIT_MULTITHREADED)
+    try:
+        return frozenset(answer[2]), _default_endpoint()
+    except OSError:
+        # Not said in the log: None sends the engine back to re-reading the
+        # list every time, which finds the same things out the long way, and
+        # endpoint_state() above reports a Core Audio that stopped answering.
+        return None
+    finally:
+        if started in (_S_OK, _S_FALSE):
+            _ole32.CoUninitialize()
 
 
 def endpoint_state():
@@ -1439,7 +1539,14 @@ class Engine(threading.Thread):
     # that is meant to be unnoticeable. Ten seconds is nothing next to an
     # interval counted in minutes, and costs about 0.5 %. Reading what Windows
     # does to the sound rides along with it and adds 6.6 ms.
+    #
+    # Since audio_layout() the restart happens only when Windows reports a
+    # different set of outputs, so most scans cost the reading alone.
     SCAN_S = 10
+
+    # How long quitting waits for the pulse that is going out. Longer than the
+    # longest pulse on one output; the outputs after it are skipped.
+    QUIT_WAIT_S = 6
 
     def __init__(self):
         super().__init__(daemon=True)
@@ -1514,6 +1621,9 @@ class Engine(threading.Thread):
         # than inventing a figure.
         self.gains = {}
         self.scanned_at = 0.0           # monotonic, when the list was last read
+        # What audio_layout() and the choice of speakers looked like when the
+        # scan last re-read the list. None = re-read it next time.
+        self.layout = None
 
     # --- what the window and the tray ask about ------------------------
 
@@ -1558,7 +1668,12 @@ class Engine(threading.Thread):
                 wait = min(self.RETRY_STEPS[step], wait)
             # out of range: it is not coming back on its own, so the interval
         if self.follow_up:
-            wait = min(self.FOLLOW_UP_S, wait)
+            # Counted from when the last pulse STARTED, while last_at is when
+            # it ended: with the silence around it a pulse takes seconds per
+            # output, and "every fifteen seconds" had become every eighteen.
+            # The planned length, not the measured one - an output that took a
+            # minute to open must not be answered by pulses back to back.
+            wait = min(max(1.0, self.FOLLOW_UP_S - self.playing_span), wait)
         return wait
 
     def paused(self):
@@ -1615,14 +1730,28 @@ class Engine(threading.Thread):
         The device list is re-read first: the user can plug the speakers into
         another port or switch the Windows default output while we run, and
         PortAudio would otherwise keep handing out its start-up snapshot.
+
+        Under the lock from that reading to the last output. A device is
+        played by its position in the list, so a list re-read between two
+        outputs could send the second pulse somewhere else altogether.
         """
+        with AUDIO_LOCK:
+            return self._send(reason)
+
+    def _send(self, reason):
         refresh_devices()
         chosen, missing = targets()
         # The list has just been read, so the watch for newly plugged-in
         # devices starts again from here. Without this, a device that arrived
         # between two scans and got THIS pulse would still look new at the
         # next scan and earn a second one.
-        self.seen = {_key(device["name"]) for device in chosen}
+        before, self.seen = (self.seen,
+                             {_key(device["name"]) for device in chosen})
+        if self.seen != before:
+            # The scan goes by its picture of the outputs, and this list is
+            # newer: a speaker missing just now and back before the next scan
+            # would leave that picture unchanged and never count as arrived.
+            self.layout = None
         # The mute watch is brought up to date for exactly the same reason: a
         # device un-muted between two scans got THIS pulse, and would still
         # look newly audible at the next scan and earn a second one.
@@ -1662,6 +1791,8 @@ class Engine(threading.Thread):
         measured = []
         try:
             for device in chosen:
+                if self.stop.is_set():
+                    break           # quitting: finish one output, start no more
                 amp = asked
                 if CFG.get("amp_correction", False):
                     # Per device, not once for the pulse: the volume slider is
@@ -1682,6 +1813,8 @@ class Engine(threading.Thread):
                 except Exception as error:      # PortAudioError and friends
                     problems.append(("err_play", {"name": device["name"],
                                                   "error": error}))
+            if self.stop.is_set() and not played and not problems:
+                return None         # nothing went out, so nothing to record
             # A collision is only kept for a device this pulse still asked
             # gain_for() about. With the correction off, or the speaker no
             # longer chosen, nothing would ever clear it from the window.
@@ -1854,8 +1987,9 @@ class Engine(threading.Thread):
         that arrived un-muted would pulse for arriving, and then a second time
         at the next scan for being audible.
 
-        Costs a PortAudio restart, so it runs at most every SCAN_S - the loop
-        itself ticks once a second. Runs in the engine thread, like send().
+        Runs at most every SCAN_S - the loop itself ticks once a second - and
+        restarts PortAudio only when Windows reports other outputs than last
+        time. Runs in the engine thread, like send().
         The text it returns goes into the log, which is English whatever the
         window speaks.
         """
@@ -1863,8 +1997,24 @@ class Engine(threading.Thread):
         if now - self.scanned_at < self.SCAN_S:
             return None
         self.scanned_at = now
-        refresh_devices()
-        here = {_key(device["name"]) for device in targets()[0]}
+        layout = audio_layout()
+        if layout is not None:
+            layout += (tuple(CFG.get("devices", [])),
+                       bool(CFG.get("use_default_device", True)))
+        if layout is None or self.seen is None or layout != self.layout:
+            with AUDIO_LOCK:
+                worked = refresh_devices()
+                devices = outputs()
+                here = {_key(device["name"]) for device in targets(devices)[0]}
+            # Taken as settled only when both sides list the same outputs. A
+            # device Windows already knows and PortAudio does not yet - or the
+            # other way round - is looked at again next time.
+            settled = (worked and layout is not None and
+                       {_plain(device["name"]) for device in devices}
+                       == layout[0])
+            self.layout = layout if settled else None
+        else:
+            here = set(self.seen)
         arrived, self.seen = self.seen, here
         was_quiet = self.note_the_mute(here)
         if arrived is not None and here - arrived:
@@ -2342,6 +2492,93 @@ def release_data_folders():
     _data_mutexes.clear()
 
 
+# ------------------------------------------- the end of the Windows session
+
+WM_QUERYENDSESSION = 0x0011
+WM_ENDSESSION = 0x0016
+ENDSESSION_CLOSEAPP = 0x1
+ENDSESSION_LOGOFF = 0x80000000
+SESSION_WINDOW = "DaKeepSpeakersAliveSessionEnd"
+
+_WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+                              wintypes.WPARAM, wintypes.LPARAM)
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", _WNDPROC),
+                ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HANDLE),
+                ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HANDLE),
+                ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR)]
+
+
+def session_end_line(flags):
+    """What the log says for the flags Windows sends with WM_ENDSESSION."""
+    if flags & ENDSESSION_LOGOFF:
+        return "Ended: the user is signing out of Windows."
+    return "Ended: Windows is shutting down or restarting."
+
+
+def watch_session_end():
+    """Write the end of the run when Windows takes the app down with it.
+
+    Signing out and shutting down end the process without main() ever getting
+    to its last line, so the log could not tell them from a crash. Windows
+    announces both to every top-level window; this is a hidden one of our own,
+    in a thread of its own, so a busy Tk loop cannot make it miss the message.
+
+    Its own handle to user32: the prototypes set here must not land on the
+    functions pystray uses.
+    """
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetModuleHandleW.restype = wintypes.HMODULE
+    k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    u32.DefWindowProcW.restype = ctypes.c_ssize_t
+    u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                   wintypes.WPARAM, wintypes.LPARAM]
+    u32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
+    u32.CreateWindowExW.restype = wintypes.HWND
+    u32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND,
+        wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+    u32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                wintypes.UINT, wintypes.UINT]
+    u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+
+    def on_message(hwnd, message, wparam, lparam):
+        if message == WM_QUERYENDSESSION:
+            return 1                # never in the way of a shutdown
+        if message == WM_ENDSESSION:
+            flags = lparam & 0xFFFFFFFF
+            if not wparam:
+                pass                # called off, the session goes on
+            elif flags & ENDSESSION_CLOSEAPP and not flags & ENDSESSION_LOGOFF:
+                # Only a request, and the app may well outlive it - so not the
+                # end of the run, just the reason if one follows.
+                log("An installer asked Windows to close the app.")
+            else:
+                say_ended(session_end_line(flags))
+            return 0
+        return u32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    procedure = _WNDPROC(on_message)    # kept alive by the loop below
+    instance = k32.GetModuleHandleW(None)
+    window_class = _WNDCLASSW(lpfnWndProc=procedure, hInstance=instance,
+                              lpszClassName=SESSION_WINDOW)
+    if not u32.RegisterClassW(ctypes.byref(window_class)) or not \
+            u32.CreateWindowExW(0, SESSION_WINDOW, SESSION_WINDOW, 0, 0, 0, 0,
+                                0, None, None, instance, None):
+        log("The end of the Windows session will not be logged: error "
+            f"{ctypes.get_last_error()}")
+        return
+    message = wintypes.MSG()
+    while u32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+        u32.DispatchMessageW(ctypes.byref(message))
+
+
 # ---------------------------------------------------------------- labels
 
 def minutes_label(minutes, key_one, key_few, key_many):
@@ -2575,6 +2812,7 @@ class Settings:
         self.win = None
         self.ticker = None
         self.anim = None
+        self.rescan = None          # a re-read waiting for the pulse to end
         self.bars = []
         self.bar_full_until = 0.0
         self.bar_wait_until = 0.0
@@ -2600,14 +2838,14 @@ class Settings:
         if self.win is None:
             return
         self._remember_window()
-        for handle in (self.ticker, self.anim):
+        for handle in (self.ticker, self.anim, self.rescan):
             if handle is None:
                 continue
             try:
                 self.win.after_cancel(handle)
             except tk.TclError:
                 pass        # window already gone - the callback went with it
-        self.ticker = self.anim = None
+        self.ticker = self.anim = self.rescan = None
         self.win.destroy()
         self.win = None
 
@@ -3102,8 +3340,7 @@ class Settings:
         device index."""
         for child in self.devices_frame.winfo_children():
             child.destroy()
-        devices = outputs()
-        default = default_output()
+        devices, default = outputs_for_window()
         chosen = list(CFG.get("devices", []))
         listed = set()
 
@@ -3153,7 +3390,20 @@ class Settings:
         self._refresh_status()
 
     def _rescan(self):
-        refresh_devices()
+        """Read the list again. While a pulse is going out it has to wait its
+        turn, and it does so without blocking the window: it asks again."""
+        if self.win is None or not self.win.winfo_exists():
+            return
+        if self.rescan is not None:
+            self.win.after_cancel(self.rescan)      # clicked twice
+            self.rescan = None
+        if not AUDIO_LOCK.acquire(timeout=0.1):
+            self.rescan = self.win.after(500, self._rescan)
+            return
+        try:
+            refresh_devices()
+        finally:
+            AUDIO_LOCK.release()
         self._fill_devices()
 
     def _pulse_now(self):
@@ -3671,7 +3921,10 @@ def main():
     settings = Settings(root)
     tray = TrayIcon(root, settings)
     settings.tray = tray
-    tray.start()
+    outputs_for_window()        # so the window has a list even if the first
+    tray.start()                # pulse gets stuck opening its output
+    threading.Thread(target=watch_session_end, name="session-end",
+                     daemon=True).start()
     ENGINE.start()
     if getattr(sys, "frozen", False):
         # Run from the sources, the program Windows records is pythonw.exe
@@ -3692,6 +3945,9 @@ def main():
 
     ENGINE.stop.set()
     ENGINE.wake.set()
+    if settings.win is not None and settings.win.winfo_exists():
+        settings.win.withdraw()     # gone at once, not after the pulse below
+        root.update_idletasks()
     try:
         tray.icon.stop()
     except Exception:
@@ -3700,8 +3956,15 @@ def main():
         # it would mean a message about a failure to tidy up an icon the user
         # can no longer see - and there is nowhere left to show it anyway.
         pass
-    stop_crash_trace()
-    log("Ended.")
+    # The pulse going out is let finish: cut off it can click, and leaving
+    # while the audio library is in use by another thread can crash on the way.
+    ENGINE.join(ENGINE.QUIT_WAIT_S)
+    if ENGINE.is_alive():
+        say_ended("Ended without waiting for an output that would not open.")
+        # No clean-up on purpose: it would restart the library under the
+        # thread that is still stuck inside it.
+        os._exit(0)
+    say_ended()
     return 0
 
 

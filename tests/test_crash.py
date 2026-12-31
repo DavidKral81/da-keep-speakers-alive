@@ -10,7 +10,9 @@ instance, so a second tray icon shows up for a few seconds.
 native really crashes the process below Python: Windows writes an
 "Application Error" record of it and may keep a crash report in
 C:\\ProgramData\\Microsoft\\Windows\\WER. The next start must copy both the
-faulthandler trace and that record into the log.
+faulthandler trace and that record into the log. Where Windows records no
+crash of any program (a Python crashed on purpose proves it), the checks that
+need the record are listed as NOT CHECKED instead of failing.
 
 Run:  .venv\\Scripts\\python.exe tests\\test_crash.py
       (after installer\\build_installer.ps1; without the built program the
@@ -41,6 +43,7 @@ if "--built" in sys.argv:
     BUILT = Path(sys.argv[sys.argv.index("--built") + 1])
 APP = "Da Keep Speakers Alive"
 FAILED = []
+NOT_CHECKED = []
 
 
 def check(name, condition, detail=""):
@@ -48,6 +51,51 @@ def check(name, condition, detail=""):
           + (f"   {detail}" if detail and not condition else ""))
     if not condition:
         FAILED.append(name)
+
+
+def not_checked(name, why):
+    print(f"  NOT CHECKED  {name}   {why}")
+    NOT_CHECKED.append(name)
+
+
+def end_the_session(pid, wait=20):
+    """Tell the hidden window of this one process that the user signs out.
+
+    The very messages Windows sends, to nobody else: the installed app has a
+    window of the same class. Returns the answer to "may Windows end?", or
+    None when the window never showed up.
+    """
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.WinDLL("user32")
+    u32.FindWindowExW.restype = wintypes.HWND
+    u32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND,
+                                  wintypes.LPCWSTR, wintypes.LPCWSTR]
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                             ctypes.POINTER(wintypes.DWORD)]
+    u32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    until = time.monotonic() + wait
+    while time.monotonic() < until:
+        hwnd = None
+        while True:
+            hwnd = u32.FindWindowExW(None, hwnd,
+                                     "DaKeepSpeakersAliveSessionEnd", None)
+            if not hwnd:
+                break
+            owner = wintypes.DWORD()
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == pid:
+                answer, _ = ctypes.c_size_t(), ctypes.c_size_t()
+                logoff = 0x80000000 - (1 << 32)
+                u32.SendMessageTimeoutW(hwnd, 0x0011, 0, logoff, 0, 5000,
+                                        ctypes.byref(answer))
+                u32.SendMessageTimeoutW(hwnd, 0x0016, 1, logoff, 0, 5000,
+                                        ctypes.byref(_))
+                return answer.value
+        time.sleep(0.2)
+    return None
 
 
 def windows_of(pid):
@@ -100,11 +148,42 @@ def run(exe, env, *args, limit=40):
             process.wait(timeout=10)
 
 
-def windows_has_record(exe, wait=40):
-    """Wait until Windows has written its crash record of this very copy."""
+def crash_a_python():
+    """Crash a Python of our own the same way. Returns (its path, its pid)."""
+    # Not sys.executable: in a virtual environment that only starts another
+    # process, and the one that crashes would have a pid nobody told us.
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    process = subprocess.Popen(
+        [python, "-I", "-c",
+         "import ctypes; ctypes.c_int.from_address(0).value"],
+        stderr=subprocess.DEVNULL)
+    code = process.wait(timeout=30)
+    if code != 0xC0000005:
+        raise RuntimeError(f"the control crash ended with {code:#x}")
+    return python, process.pid
+
+
+def windows_records_crashes(exe, wait=40):
+    """True: Windows recorded the crash of this copy. False: it did not,
+    although it recorded one of another program. None: it records nobody's,
+    so nothing can be said about the app.
+    """
+    if windows_has_record(exe, wait=10):
+        return True
+    python, pid = crash_a_python()
+    if windows_has_record(exe, wait=wait - 10):
+        return True
+    return False if windows_has_record(python, wait=2, pid=pid) else None
+
+
+def windows_has_record(exe, wait, pid=None):
+    """Wait until Windows has written its crash record of this program - and,
+    with a pid, of that one process."""
     query = ("*[System[Provider[@Name='Application Error'] and (EventID=1000)"
              " and TimeCreated[timediff(@SystemTime) <= 600000]] and "
-             "EventData[Data[@Name='AppName']='DaKeepSpeakersAlive.exe']]")
+             f"EventData[Data[@Name='AppName']='{Path(exe).name}'"
+             + (f" and Data[@Name='ProcessId']='{pid:#x}'" if pid else "")
+             + "]]")
     until = time.monotonic() + wait
     while time.monotonic() < until:
         try:
@@ -115,7 +194,8 @@ def windows_has_record(exe, wait=40):
         except subprocess.TimeoutExpired:
             continue
         # The path as it stands in XML (& and < escaped).
-        if done.returncode == 0 and xml_escape(str(exe)) in \
+        if done.returncode == 0 and (xml_escape(str(exe)) if pid is None
+                                     else "<Event") in \
                 done.stdout.decode("utf-16", "replace"):
             return True
         time.sleep(1)
@@ -193,12 +273,33 @@ def main():
               written().count("Test run (--crash none)") == 1,
               written().count("Test run (--crash none)"))
 
+        print("the user signs out of Windows")
+        leaving = subprocess.Popen([str(exe), "--crash", "none", *test, "8"],
+                                   env=env)
+        try:
+            answer = end_the_session(leaving.pid)
+            code = leaving.wait(timeout=40)
+        finally:
+            if leaving.poll() is None:
+                leaving.kill()
+                leaving.wait(timeout=10)
+        this_run = written().rsplit("Start.", 1)[-1]
+        check("the app lets Windows go on", answer == 1, answer)
+        check("and its log says how the run ended, once",
+              code == 0 and this_run.count("Ended") == 1
+              and "Ended: the user is signing out" in this_run,
+              (code, this_run))
+
         print("native: the process dies below Python")
         code = run(exe, env, "--crash", "native", *test, "5")
         check("it really dies of an access violation", code == 0xC0000005,
               hex(code) if code is not None else code)
-        check("Windows records the crash of this copy",
-              windows_has_record(exe))
+        recorded = windows_records_crashes(exe)
+        if recorded is None:
+            not_checked("Windows records the crash of this copy",
+                        "Windows on this computer records no crash at all")
+        else:
+            check("Windows records the crash of this copy", recorded)
         trace = data / "crash-trace.txt"
         check("faulthandler wrote its trace", trace.exists() and trace
               .read_text(encoding="utf-8", errors="replace").strip() != "")
@@ -211,9 +312,12 @@ def main():
         check("its start reported the native crash's trace",
               "The previous run crashed below Python" in text
               and "Windows fatal exception" in text, text[-600:])
-        check("and the record Windows keeps of it",
-              "Windows recorded a crash of this program" in text
-              and "c0000005" in text, text[-600:])
+        if recorded is None:
+            not_checked("and the record Windows keeps of it", "there is none")
+        else:
+            check("and the record Windows keeps of it",
+                  "Windows recorded a crash of this program" in text
+                  and "c0000005" in text, text[-600:])
         check("the callback error is in the log",
               "Unhandled error (window): ZeroDivisionError" in text,
               text[-600:])
@@ -243,6 +347,10 @@ def main():
                 ("the callback error", "Unhandled error (window)"),
                 ("the thread error", "Unhandled error (thread"),
                 ("the main error", "Unhandled error (main)")):
+            if recorded is None and what == "the Windows record":
+                not_checked(f"{what} is in the log exactly once",
+                            "there is none")
+                continue
             check(f"{what} is in the log exactly once",
                   text.count(needle) == 1, text.count(needle))
         check("no path from the user's profile in the log",
@@ -258,10 +366,12 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
 
     print()
+    if NOT_CHECKED:
+        print(f"{len(NOT_CHECKED)} NOT CHECKED: {', '.join(NOT_CHECKED)}")
     if FAILED:
         print(f"{len(FAILED)} check(s) FAILED: {', '.join(FAILED)}")
         return 1
-    print("all checks passed")
+    print("all other checks passed" if NOT_CHECKED else "all checks passed")
     return 0
 
 

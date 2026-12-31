@@ -145,7 +145,8 @@ WHICH SPEAKERS TO KEEP AWAKE
         another port. A device that is not connected at the moment
         stays in the list, marked "(not connected)".
     Reload the list of devices
-        For when you have just plugged something in.
+        For when you have just plugged something in. While a pulse
+        is going out, the list is read once it is over.
 
 HOW OFTEN TO SEND A PULSE
     30 seconds to 15 minutes, 3 minutes by default. The interval
@@ -244,7 +245,8 @@ LINKS AT THE FOOT OF THE WINDOW
     the page only when you click the link.
 
 At the very bottom: a "Quit application"
-button.
+button. If a pulse is just going out, the app lets it finish and
+quits after it, usually within three seconds.
 
 
 
@@ -493,7 +495,10 @@ Look at "Status" in the window first, then at keep_alive.log
       the project page with these lines - read them through first.
       The record Windows keeps is read by the installed app only.
       A restart, a sign-out or a shutdown of Windows is no crash:
-      then the log simply has a "Start." with no "Ended." before it.
+      the run then ends in the log with "Ended: the user is signing
+      out of Windows." or "Ended: Windows is shutting down or
+      restarting." Only a run cut short by a crash, a power failure
+      or a forced end is left without one.
 
   "The crash record could not be set up ..."
       crash-trace.txt in the data folder cannot be written. The app

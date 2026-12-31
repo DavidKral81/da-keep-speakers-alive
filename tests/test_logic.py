@@ -9,9 +9,14 @@ it complain. A check nobody ever tried to break looks exactly the same in the
 report as a check that does not work at all.
 """
 
+import ctypes
 import json
+import os
 import sys
 import tempfile
+import threading
+import time
+from ctypes import wintypes
 from pathlib import Path
 
 import numpy as np
@@ -19,6 +24,13 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "windows"))
 sys.path.insert(0, str(ROOT / "tools"))
+
+# Before the import, not after it: the app reads its settings while it is
+# being imported, and writes the shipped template out when there are none.
+TEST_DATA = Path(tempfile.gettempdir()) / "da-keep-speakers-alive-test-data"
+TEST_DATA.mkdir(exist_ok=True)
+(TEST_DATA / "config.json").unlink(missing_ok=True)
+os.environ["DKSA_DATA_DIR"] = str(TEST_DATA)
 
 import keep_alive as K                                  # noqa: E402
 import texts                                            # noqa: E402
@@ -653,13 +665,20 @@ def test_retry_after_a_failed_pulse():
         K.CFG["interval_s"] = 300
         engine.error_items, engine.retries = [], 0
         engine.follow_up = 1
-        check("a pulse owed a second one comes back within seconds",
-              engine.gap() == engine.FOLLOW_UP_S, engine.gap())
+        # last_at is when the pulse ENDED, the promise is about when the next
+        # one STARTS - so the length of the pulse has to come off.
+        engine.playing_span = 2.5
+        check("a pulse owed a second one starts FOLLOW_UP_S after the first",
+              engine.gap() + 2.5 == engine.FOLLOW_UP_S, engine.gap())
+        engine.playing_span = 60.0
+        check("a burst longer than that is not followed back to back",
+              engine.gap() == 1.0, engine.gap())
+        engine.playing_span = 2.5
         # The last one owed shortens it exactly as much as the first: the count
         # says HOW MANY are still coming, never how far apart they are.
         engine.follow_up = engine.FOLLOW_UPS
         check("and the gap is the same whether one is owed or all of them",
-              engine.gap() == engine.FOLLOW_UP_S, engine.gap())
+              engine.gap() + 2.5 == engine.FOLLOW_UP_S, engine.gap())
         engine.error_items, engine.retries = [("err_no_device", {})], 1
         check("and a retry that is sooner still wins over it",
               engine.gap() == 10, engine.gap())
@@ -670,6 +689,7 @@ def test_retry_after_a_failed_pulse():
               engine.gap() == 10, engine.gap())
         engine.follow_up = 0
     finally:
+        engine.playing_span = 0.0
         K.targets, K.log, K.play = saved_targets, saved_log, saved_play
         engine.retries, engine.error_items, engine.last_at, engine.partly = saved
         engine.paused_until = saved_pause
@@ -1588,6 +1608,7 @@ def test_a_speaker_plugged_in_gets_the_pulse_at_once():
             engine.scanned_at = 0.0
             here[:] = [headphones, speakers]
             silent = []
+            engine.stop.clear()         # the loop above ended by setting it
             engine.send(" (test)")
             check("a real pulse reached both stand-in devices",
                   played == [headphones, speakers], played)
@@ -1634,6 +1655,294 @@ def test_a_speaker_plugged_in_gets_the_pulse_at_once():
         engine.wake.clear()
         K.CFG.clear()
         K.CFG.update(saved_cfg)
+
+
+# ------------------------------------------- the engine, the window, the end
+
+class held_lock:
+    """The audio lock held by somebody else, the way a long pulse holds it.
+
+    From a thread of its own: it is a lock the same thread may take twice, so
+    holding it here would hold nothing.
+    """
+
+    def __enter__(self):
+        self.taken, self.let_go = threading.Event(), threading.Event()
+
+        def hold():
+            with K.AUDIO_LOCK:
+                self.taken.set()
+                self.let_go.wait(20)
+        self.thread = threading.Thread(target=hold, daemon=True)
+        self.thread.start()
+        assert self.taken.wait(5), "the lock could not be taken"
+        return self
+
+    def __exit__(self, *_):
+        self.let_go.set()
+        self.thread.join(5)
+
+
+def test_the_list_is_re_read_only_when_it_changes():
+    """Looking for new speakers must not restart the audio library every time.
+
+    Every restart is a risk (one of them ended the whole app), and there used
+    to be thousands a day. But the shortcut must not cost a single arrival:
+    whatever the two lists disagree about has to be looked at again.
+    """
+    print("the device list is re-read only when Windows reports a change")
+    engine = K.ENGINE
+    names = ("seen", "muted", "scanned_at", "layout", "gains", "error_items",
+             "retries", "last_at", "last_wall", "count", "partly",
+             "playing_span")
+    saved = {name: getattr(engine, name) for name in names}
+    saved_k = (K.refresh_devices, K.outputs, K.targets, K.endpoint_state,
+               K.audio_layout, K.play)
+    saved_cfg = dict(K.CFG)
+    in_windows, in_library, default = ["Desk", "Monitor"], [], ["Desk"]
+    in_library[:] = in_windows
+    chosen, restarts, answers = ["Desk", "Dock"], [], [True]
+
+    def scan():
+        engine.scanned_at = 0.0
+        before = len(restarts)
+        found = engine.a_device_needs_a_pulse()
+        return len(restarts) - before, found
+
+    try:
+        K.refresh_devices = lambda: restarts.append(1) or True
+        K.outputs = lambda: [{"name": name, "index": i, "samplerate": 48000,
+                              "channels": 2}
+                             for i, name in enumerate(in_library)]
+        K.targets = lambda devices=None: (
+            [d for d in K.outputs() if d["name"] in chosen], [])
+        K.endpoint_state = lambda: (set(), set(), {})
+        K.audio_layout = lambda: (
+            (frozenset(K._plain(n) for n in in_windows), K._plain(default[0]))
+            if answers[0] else None)
+        K.play = lambda device, wave: FAKE_TIMING
+        K.CFG["devices"], K.CFG["use_default_device"] = ["Desk"], False
+        engine.seen = engine.muted = engine.layout = None
+
+        check("the first look reads it", scan() == (1, None), len(restarts))
+        got = [scan() for _ in range(5)]
+        check("five more with nothing changed read it no more",
+              got == [(0, None)] * 5, got)
+
+        default[0] = "Monitor"
+        got = [scan()[0], scan()[0]]
+        check("another default output: read once", got == [1, 0], got)
+        K.CFG["devices"] = ["Desk", "Dock"]
+        got = [scan()[0], scan()[0]]
+        check("another choice of speakers: read once", got == [1, 0], got)
+
+        # Windows knows the new one before the library does.
+        in_windows.append("Dock")
+        got = [scan(), scan()]
+        check("an output only one side lists is looked at again each time",
+              got == [(1, None), (1, None)], got)
+        in_library.append("Dock")
+        got = scan()
+        check("and is pulsed, cold, as soon as both have it", got[0] == 1
+              and got[1] and got[1][1] is True, got)
+        got = scan()
+        check("after which it is quiet again", got == (0, None), got)
+
+        # Away while a pulse goes out, back before the next scan: Windows then
+        # reports exactly the outputs it reported at the scan before.
+        in_library.remove("Dock")
+        engine.send(" (test)")
+        in_library.append("Dock")
+        got = scan()
+        check("one that was missing from a pulse still counts as arriving",
+              got[1] and got[1][1] is True, got)
+
+        answers[0] = None
+        got = [scan()[0], scan()[0]]
+        check("Windows not answering: read every time, as before",
+              got == [1, 1], got)
+    finally:
+        (K.refresh_devices, K.outputs, K.targets, K.endpoint_state,
+         K.audio_layout, K.play) = saved_k
+        for name, value in saved.items():
+            setattr(engine, name, value)
+        K.CFG.clear()
+        K.CFG.update(saved_cfg)
+
+    # The real two lists. If they never matched on this machine, everything
+    # above would be true and the restarts would go on all the same.
+    layout = K.audio_layout()
+    if layout is not None:
+        K.refresh_devices()
+        listed = {K._plain(d["name"]) for d in K.outputs()}
+        check("here, Windows and the library list the same outputs",
+              listed == layout[0], sorted(listed ^ layout[0]))
+        index = K.default_output()
+        ours = [K._plain(d["name"]) for d in K.outputs()
+                if d["index"] == index]
+        check("and agree on the default one",
+              ours == ([layout[1]] if layout[1] else []), (ours, layout[1]))
+
+
+def test_the_window_does_not_wait_for_a_pulse():
+    print("the window gets a device list even while a pulse holds the outputs")
+    saved = (K.outputs, K.default_output, K._last_outputs)
+    try:
+        K.outputs, K.default_output = lambda: ["first"], lambda: 1
+        check("free: the list is read", K.outputs_for_window() == (["first"], 1))
+        K.outputs, K.default_output = lambda: ["second"], lambda: 2
+        with held_lock():
+            started = time.monotonic()
+            got = K.outputs_for_window()
+            took = time.monotonic() - started
+        check("held: the last list, at once", got == (["first"], 1)
+              and took < 1.0, (got, round(took, 2)))
+        check("free again: the new one",
+              K.outputs_for_window() == (["second"], 2))
+    finally:
+        K.outputs, K.default_output, K._last_outputs = saved
+
+
+def test_a_pulse_to_several_outputs():
+    print("a pulse to several outputs is one piece, and quitting stops it")
+    engine = K.ENGINE
+    names = ("seen", "muted", "scanned_at", "layout", "gains", "error_items",
+             "retries", "last_at", "last_wall", "count", "partly",
+             "playing_span")
+    saved = {name: getattr(engine, name) for name in names}
+    saved_k = (K.refresh_devices, K.targets, K.play, K.log)
+    played, got_in, lines, on_play = [], [], [], []
+
+    def stand_in(device, wave):
+        # Somebody else asking for the list right now - "Reload the device
+        # list" does exactly that - has to be kept out.
+        def ask():
+            free = K.AUDIO_LOCK.acquire(timeout=0.05)
+            got_in.append(free)
+            if free:
+                K.AUDIO_LOCK.release()
+        other = threading.Thread(target=ask)
+        other.start()
+        other.join()
+        played.append(device["name"])
+        for action in on_play:
+            action()
+        return FAKE_TIMING
+
+    try:
+        K.refresh_devices = lambda: True
+        K.targets = lambda devices=None: (
+            [{"name": name, "index": i, "samplerate": 48000, "channels": 2}
+             for i, name in enumerate(("One", "Two"))], [])
+        K.play, K.log = stand_in, lines.append
+        engine.stop.clear()
+        engine.send(" (test)")
+        check("both played", played == ["One", "Two"], played)
+        check("and nobody could re-read the list in between",
+              got_in == [False, False], got_in)
+
+        played.clear()
+        lines.clear()
+        on_play.append(engine.stop.set)
+        engine.send(" (test)")
+        check("quitting during the first: the second is not started",
+              played == ["One"], played)
+        check("and the log says what did go out", len(lines) == 1
+              and "One" in lines[0] and "Two" not in lines[0], lines)
+
+        played.clear()
+        lines.clear()
+        count = engine.count
+        answer = engine.send(" (test)")
+        check("quitting before it began: nothing sent, nothing recorded",
+              (played, lines, answer, engine.count) == ([], [], None, count),
+              (played, lines, answer, engine.count - count))
+    finally:
+        engine.stop.clear()
+        K.refresh_devices, K.targets, K.play, K.log = saved_k
+        for name, value in saved.items():
+            setattr(engine, name, value)
+
+
+def test_the_end_of_the_session_is_logged():
+    """Windows taking the app down must not look like a crash in the log.
+
+    The messages are the real ones, sent to the real hidden window - but only
+    to the one belonging to THIS process: the app the user is running has a
+    window of the same class, and must not be told that Windows is ending.
+    """
+    print("signing out and shutting down leave an end in the log")
+    check("signing out and shutting down are told apart",
+          "signing out" in K.session_end_line(K.ENDSESSION_LOGOFF)
+          and "shutting down" in K.session_end_line(0))
+
+    u32 = ctypes.WinDLL("user32")
+    u32.FindWindowExW.restype = wintypes.HWND
+    u32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND,
+                                  wintypes.LPCWSTR, wintypes.LPCWSTR]
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                             ctypes.POINTER(wintypes.DWORD)]
+    u32.SendMessageW.restype = ctypes.c_ssize_t
+    u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                 wintypes.LPARAM]
+
+    def our_window():
+        hwnd = None
+        while True:
+            hwnd = u32.FindWindowExW(None, hwnd, K.SESSION_WINDOW, None)
+            if not hwnd:
+                return None
+            owner = wintypes.DWORD()
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == os.getpid():
+                return hwnd
+
+    saved = (K.log, K.stop_crash_trace, K._ended)
+    lines, disarmed = [], []
+    thread = threading.Thread(target=K.watch_session_end, daemon=True)
+    try:
+        K.log, K._ended = lines.append, False
+        K.stop_crash_trace = lambda: disarmed.append(1)
+        thread.start()
+        until = time.monotonic() + 5
+        while not our_window() and time.monotonic() < until:
+            time.sleep(0.05)
+        hwnd = our_window()
+        check("the hidden window is there", bool(hwnd), lines)
+        if not hwnd:
+            return
+        check("it never stands in the way of a shutdown",
+              u32.SendMessageW(hwnd, K.WM_QUERYENDSESSION, 0, 0) == 1)
+        check("being asked is not an end yet", lines == [], lines)
+        u32.SendMessageW(hwnd, K.WM_ENDSESSION, 0, 0)
+        check("nor is a shutdown that was called off", lines == [], lines)
+        u32.SendMessageW(hwnd, K.WM_ENDSESSION, 1, K.ENDSESSION_CLOSEAPP)
+        check("an installer's request is noted, but ends nothing",
+              len(lines) == 1 and not lines[0].startswith("Ended")
+              and not disarmed, lines)
+        lines.clear()
+        # As Windows sends it: the top bit makes the number negative.
+        u32.SendMessageW(hwnd, K.WM_ENDSESSION, 1,
+                         K.ENDSESSION_LOGOFF - (1 << 32))
+        check("signing out ends the run in the log",
+              lines == [K.session_end_line(K.ENDSESSION_LOGOFF)]
+              and disarmed == [1], (lines, disarmed))
+        K.say_ended()
+        check("and the usual ending does not add a second one",
+              len(lines) == 1, lines)
+    finally:
+        K.log, K.stop_crash_trace, K._ended = saved
+        if thread.ident:
+            u32.PostThreadMessageW(thread.ident, 0x0012, 0, 0)      # WM_QUIT
+            thread.join(5)
+
+
+def test_tests_have_a_data_folder_of_their_own():
+    print("the tests keep the app's files out of the source folder")
+    check("the data folder is the one the test chose", K.DATA == TEST_DATA,
+          K.DATA)
+    check("and that is where the import wrote its settings",
+          (TEST_DATA / "config.json").exists(), sorted(TEST_DATA.iterdir()))
 
 
 # --------------------------------------------------- dynamic volume correction
@@ -2831,6 +3140,11 @@ def main():
                  test_a_pause_runs_in_real_time,
                  test_the_engine_loop_does_its_job,
                  test_a_speaker_plugged_in_gets_the_pulse_at_once,
+                 test_the_list_is_re_read_only_when_it_changes,
+                 test_the_window_does_not_wait_for_a_pulse,
+                 test_a_pulse_to_several_outputs,
+                 test_the_end_of_the_session_is_logged,
+                 test_tests_have_a_data_folder_of_their_own,
                  test_the_volume_correction,
                  test_one_endpoint_that_will_not_answer,
                  test_config_encoding, test_problems,

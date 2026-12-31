@@ -22,13 +22,23 @@ change what the app does afterwards.
 """
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "windows"))
+
+# Before the import - see test_logic.py.
+TEST_DATA = Path(tempfile.gettempdir()) / "da-keep-speakers-alive-test-data"
+TEST_DATA.mkdir(exist_ok=True)
+(TEST_DATA / "config.json").unlink(missing_ok=True)
+os.environ["DKSA_DATA_DIR"] = str(TEST_DATA)
 
 import keep_alive as K                                  # noqa: E402
 
@@ -55,6 +65,65 @@ def step(name, action):
     except Exception as error:
         FAILED.append(f"{name}: {error}")
         print(f"  FAIL  {name}: {error}")
+
+
+# The whole app, from the sources, with an output that only pretends: play()
+# takes sys.argv[1] seconds. Nothing makes a sound; an icon shows for a moment.
+QUITTING = """
+import sys, time
+sys.path.insert(0, sys.argv.pop(1))
+takes, waits = float(sys.argv.pop(1)), float(sys.argv.pop(1))
+import keep_alive as K
+K.already_running = lambda: False
+K.refresh_devices = lambda: True
+K.targets = lambda devices=None: ([{"name": "Pretended", "index": 0,
+                                    "samplerate": 48000, "channels": 2}], [])
+def play(device, wave):
+    K.log("play begins")
+    time.sleep(takes)
+    return 0.1, takes, 0.1
+K.play = play
+K.CFG.update(active=True, log=True)
+if waits:
+    K.ENGINE.QUIT_WAIT_S = waits
+sys.exit(K.main())
+"""
+
+
+def quitting_during_a_pulse():
+    """Both runs at once: a pulse that ends in time, and one that never does."""
+    runs = []
+    try:
+        for name, takes, waits in (("ends", 5, 0), ("stuck", 60, 1)):
+            folder = Path(tempfile.mkdtemp(prefix="dksa-quit-"))
+            windows = Path(K.__file__).resolve().parent
+            runs.append((name, folder, subprocess.Popen(
+                [sys.executable, "-c", QUITTING, str(windows), str(takes),
+                 str(waits), "--no-dialog", "--quit-after", "3"],
+                env=dict(os.environ, DKSA_DATA_DIR=str(folder)))))
+        logs = {}
+        for name, folder, process in runs:
+            try:
+                code = process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                raise AssertionError(f"{name}: did not quit within 30 s")
+            assert code == 0, f"{name}: exit {code}"
+            logs[name] = [line.split("  ", 1)[-1] for line in
+                          (folder / "keep_alive.log").read_text(
+                              encoding="utf-8").splitlines()]
+        for name, lines in logs.items():
+            assert any("play begins" in line for line in lines), (name, lines)
+            assert sum("Ended" in line for line in lines) == 1, (name, lines)
+        ends, stuck = logs["ends"], logs["stuck"]
+        assert "Ended." in ends[-1] and "Pulse" in ends[-2] \
+            and "Pretended" in ends[-2], f"the pulse was cut off: {ends}"
+        assert "without waiting" in stuck[-1], stuck
+    finally:
+        for _, folder, process in runs:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def main():
@@ -343,6 +412,44 @@ def main():
                 K.CFG["active"] = was[2].get("active", True)
         step("the tray copes with every state, not just 'ok'", tray_every_state)
         step("the device list can be reloaded", settings._rescan)
+
+        def reload_during_a_pulse():
+            # The engine holds the outputs for as long as a pulse takes, and
+            # opening one has been seen to take minutes. The window must stay
+            # alive through it and still do what was asked afterwards.
+            real, reloaded = K.refresh_devices, []
+            taken, let_go = threading.Event(), threading.Event()
+
+            def hold():
+                with K.AUDIO_LOCK:
+                    taken.set()
+                    let_go.wait(20)
+            other = threading.Thread(target=hold, daemon=True)
+            K.refresh_devices = lambda: reloaded.append(1) or real()
+            try:
+                other.start()
+                assert taken.wait(5)
+                started = time.monotonic()
+                settings._rescan()
+                settings._rescan()                      # an impatient click
+                settings._fill_devices()
+                took = time.monotonic() - started
+                assert took < 1.5, f"the window stood still for {took:.1f} s"
+                assert not reloaded, "re-read under a pulse"
+                let_go.set()
+                other.join(5)
+                until = time.monotonic() + 3
+                while time.monotonic() < until:
+                    root.update()
+                    time.sleep(0.02)
+                assert reloaded == [1], f"re-read {len(reloaded)} times"
+            finally:
+                let_go.set()
+                K.refresh_devices = real
+        step("reloading during a pulse waits without freezing the window",
+             reload_during_a_pulse)
+        step("quitting lets the pulse finish, but not for ever",
+             quitting_during_a_pulse)
 
         def texts_in_the_window():
             """Every label the window really carries, with its position."""

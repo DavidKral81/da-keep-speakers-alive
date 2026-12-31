@@ -20,15 +20,17 @@ Earlier versions are described in the notes of each
 - At most 20 different unhandled errors are written per run, each block whole
   even when several threads fail at once. A test copy started with `--crash`
   sends no pulse on request and leaves the logon task alone.
-- An app that has crashed comes back within five minutes: the logon task now
-  checks every five minutes that it is running. Until now it brought back only
-  a copy the task itself had started, not one started by the installer or by
-  hand. An app you quit yourself stays off until you next sign in to Windows.
-  Installing this version updates the task.
+- With "Start when I log in to Windows" on, an app that has crashed comes back
+  within five minutes: the logon task now checks every five minutes that it is
+  running. Until now it brought back only a copy the task itself had started,
+  not one started by the installer or by hand. When the crash shows a message
+  box, the app comes back once that is closed. An app you quit yourself stays
+  off until you next sign in, and so does one you told the installer not to
+  start. Installing this version updates the task.
 - When the audio library fails to start — while Windows is still signing in,
   say — the app keeps trying and sends the pulse as soon as it succeeds. It
   used to stay silent until it was restarted, or not start at all.
-- The app reserves about 30 MB of memory instead of several hundred.
+- The app reserves about 40 MB of memory instead of several hundred.
 - Looking for newly connected speakers no longer restarts the audio library
   every ten seconds, only when Windows reports a change. The library once
   crashed the app during such a restart. Where Windows and the library never

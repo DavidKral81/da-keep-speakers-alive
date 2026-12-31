@@ -2,9 +2,10 @@
 
 Task Scheduler starts the app every few minutes, in case it has died: its own
 "restart on failure" watches only a copy the task itself started, not one
-started by the installer or by hand - and such a copy, once crashed, stayed
-down for hours. Nearly every one of those starts finds the app running, or
-quit by the user, and has to end again at no cost and without a word.
+started by the installer or by hand - and such a copy, once crashed, would
+stay down until the next sign-in. Nearly every one of those starts finds the
+app running, or quit by the user, and has to end again at no cost and without
+a word.
 
 That is why this is a module of its own, needing nothing but the standard
 library: keep_alive.py asks it before it loads the audio and the window.
@@ -102,12 +103,18 @@ def quit_marker(folder):
 
 def remember_the_quit(folder):
     """The user closed the app: scheduled starts leave it alone from now on.
-    Raises OSError - the caller has a log to write it to."""
+
+    False when Windows would not say when the user signed in: the note is
+    there, but no scheduled start will go by it. Raises OSError. The caller
+    has a log to write either to.
+    """
+    since = signed_in_at() or 0
     quit_marker(folder).write_text(
-        f"{signed_in_at() or 0}\n"
+        f"{since}\n"
         "The user quit the app. Task Scheduler does not start it again before\n"
         "the next sign-in to Windows; starting it by hand deletes this file.\n",
         encoding="utf-8")
+    return since > 0
 
 
 def forget_the_quit(folder):

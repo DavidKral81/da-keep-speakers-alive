@@ -1041,6 +1041,11 @@ class ResultWindow:
                         0, tx("ins_msg_running"), APP_NAME, 0x40)
                 else:
                     subprocess.Popen([str(TARGET_DIR / EXE_NAME)])
+            elif (TARGET_DIR / EXE_NAME).exists() \
+                    and not other_instance_running():
+                # Not now. The logon task looks every few minutes whether the
+                # app is running and would start it all the same.
+                subprocess.Popen([str(TARGET_DIR / EXE_NAME), "--stay-off"])
         self.r.destroy()
 
 

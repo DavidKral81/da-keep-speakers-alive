@@ -92,8 +92,8 @@ An icon next to the clock, and a settings window behind it.
   stays one you cannot hear.
 - **Start when I log in to Windows** — registers a task in Task Scheduler. The
   same task looks every five minutes whether the app is still there and starts
-  it again after a crash. An app you quit yourself stays off until you next
-  sign in.
+  it again after a crash (when the crash shows a message box, once that is
+  closed). An app you quit yourself stays off until you next sign in.
 - **Links at the foot** — the manual, the log, the project page, and a check
   for updates that opens the releases page rather than asking the network by
   itself. The log is always written: some 28 kB a day, and never past 4 MB,
@@ -166,7 +166,8 @@ Run from source, the settings and the log sit next to the sources. An installed
 copy will put them in `%APPDATA%\Da Keep Speakers Alive` instead.
 
 Other switches: `--pulse` sends one pulse and quits, `--autostart-on` /
-`--autostart-off` are for the installer, `--scheduled` is for Task Scheduler.
+`--autostart-off` / `--stay-off` are for the installer, `--scheduled` is for
+Task Scheduler.
 
 Full instructions: [English manual](docs/___INFO-READ.txt) ·
 [česky](docs/___INFO-CTI.txt)

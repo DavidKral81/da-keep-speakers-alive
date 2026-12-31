@@ -73,10 +73,10 @@ SCHEDULED = "--scheduled" in sys.argv
 if __name__ == "__main__" and SCHEDULED and startup.nothing_to_do(DATA):
     sys.exit(0)
 
-# numpy reserves working memory for a thread per processor core the moment it
-# is loaded - half a gigabyte on a 24-thread machine, for an app that computes
-# one short sine wave. It has to be told before the import. Measured: 512 MB
-# reserved without this line, 30 MB with it.
+# numpy reserves working memory for every thread the processor can run the
+# moment it is loaded, some 21 MB for each - for an app that computes one short
+# sine wave. It has to be told before the import. Measured: 30 MB reserved in
+# all with this line.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np                                      # noqa: E402
@@ -575,6 +575,22 @@ def say_ended(line="Ended."):
         _ended = True
         stop_crash_trace()
         log(line)
+
+
+def run_goes_on():
+    """The end of the Windows session was announced, and did not come.
+
+    The run has its last line in the log and its crash trace is disarmed. Left
+    like that, the app would sit next to the clock looking well and never send
+    a pulse or a word again.
+    """
+    global _ended
+    with _LOG_LOCK:
+        if not _ended:
+            return
+        _ended = False
+        log("Windows did not end the session after all - carrying on.")
+        start_crash_trace()
 
 
 def stop_crash_trace():
@@ -1647,6 +1663,10 @@ class Engine(threading.Thread):
     # outputs after it are skipped. The window and the icon are gone by then.
     QUIT_WAIT_S = 10
 
+    # How long no pulse is started after Windows has said that the session is
+    # ending. It normally takes the app down within seconds.
+    SESSION_END_S = 120
+
     def __init__(self):
         super().__init__(daemon=True)
         self.wake = threading.Event()   # settings changed / pulse now / quit
@@ -1727,6 +1747,10 @@ class Engine(threading.Thread):
         # that the last scans found, and how many of them in a row.
         self.disagreement = None
         self.disagreed = 0
+        # Windows is ending the session: nothing is started before this moment
+        # (monotonic, 0 = it is not). Not the same as `stop`, which is for good
+        # - see run_goes_on().
+        self.held_until = 0.0
 
     # --- what the window and the tray ask about ------------------------
 
@@ -1842,16 +1866,31 @@ class Engine(threading.Thread):
             return self._send(reason)
 
     def reread_devices(self):
-        """refresh_devices(), noting when no output can be reached at all.
+        """refresh_devices(), noting when no output could be reached at all.
 
-        Everything counts as unplugged then: the scan looks again until the
-        library is back, and each speaker gets its pulse as a new arrival -
-        at once, not whenever the interval happens to run out.
+        Everything counts as unplugged while the library is down, whoever
+        brought it down: each speaker then gets its pulse as a new arrival -
+        at once, not whenever the interval happens to run out. A library that
+        runs and only would not stop is different. Nothing went away, and
+        greeting the speakers again at every scan would never end.
         """
-        if refresh_devices():
-            return True
-        self.layout, self.seen = None, set()
-        return False
+        with AUDIO_LOCK:
+            was_down = not sd._initialized
+            worked = refresh_devices()
+            if was_down or not sd._initialized:
+                self.seen = set()
+        if not worked:
+            self.layout = None      # look again at the next scan
+        return worked
+
+    def leaving(self):
+        """Is the app on its way out? No other output is started then."""
+        return self.stop.is_set() or bool(self.held_until)
+
+    def hold_still(self):
+        """Windows is ending the session, and may be gone any moment."""
+        self.held_until = time.monotonic() + self.SESSION_END_S
+        self.wake.set()
 
     def note(self, line):
         """log(), unless the end of the run is already in there. Windows can
@@ -1915,7 +1954,7 @@ class Engine(threading.Thread):
         skipped = []
         try:
             for position, device in enumerate(chosen):
-                if self.stop.is_set():
+                if self.leaving():
                     # quitting: finish one output, start no more
                     skipped = [one["name"] for one in chosen[position:]]
                     break
@@ -1939,7 +1978,7 @@ class Engine(threading.Thread):
                 except Exception as error:      # PortAudioError and friends
                     problems.append(("err_play", {"name": device["name"],
                                                   "error": error}))
-            if self.stop.is_set() and len(skipped) == len(chosen):
+            if self.leaving() and len(skipped) == len(chosen):
                 # Not even tried, so nothing to record. That includes a chosen
                 # speaker which is not connected: with the app on its way out
                 # it is no failed pulse.
@@ -2133,7 +2172,10 @@ class Engine(threading.Thread):
         if layout is not None:
             layout += (tuple(CFG.get("devices", [])),
                        bool(CFG.get("use_default_device", True)))
-        if layout is None or self.seen is None or layout != self.layout:
+        # The library being down is a reason as well, and Windows does not
+        # report it. The window restarts it too ("Reload the list of devices").
+        if (layout is None or self.seen is None or layout != self.layout
+                or not sd._initialized):
             with AUDIO_LOCK:
                 worked = self.reread_devices()
                 devices = read_outputs()
@@ -2268,6 +2310,13 @@ class Engine(threading.Thread):
 
     def run(self):
         while not self.stop.is_set():
+            if self.held_until:
+                if time.monotonic() < self.held_until:
+                    self.wake.wait(timeout=1.0)
+                    self.wake.clear()
+                    continue
+                self.held_until = 0.0
+                run_goes_on()
             attempted = False       # did this turn try a scheduled pulse?
             try:
                 self.check_for_a_break()
@@ -2443,8 +2492,8 @@ def _create_task():
 
     The second trigger starts the app again every few minutes. The restart
     after a crash covers only a copy the task itself started; one started by
-    the installer or by hand is unknown to it, and once crashed it stayed down
-    for hours. A trigger of its own, because a repetition hung on the logon
+    the installer or by hand is unknown to it, and would stay down until the
+    next logon. A trigger of its own, because a repetition hung on the logon
     trigger only begins at the NEXT logon - and the task is always created
     after one. Starts that find the app running, or quit by the user, end at
     once - see startup.py.
@@ -2673,7 +2722,9 @@ def quit_by_user(line):
     """The user closes the app, from the window or from the icon."""
     log(line)
     try:
-        startup.remember_the_quit(DATA)
+        if not startup.remember_the_quit(DATA):
+            log("Task Scheduler may start the app again: Windows would not say "
+                "when the user signed in, so the quit cannot be tied to it.")
     except OSError as error:
         log("Task Scheduler may start the app again, the note that it was "
             f"quit could not be written: {error}")
@@ -2792,8 +2843,7 @@ def watch_session_end():
                 cut_short = ENGINE.playing() is not None
                 say_ended(session_end_line(flags)
                           + (" A pulse was going out." if cut_short else ""))
-                ENGINE.stop.set()
-                ENGINE.wake.set()
+                ENGINE.hold_still()
             return 0
         return u32.DefWindowProcW(hwnd, message, wparam, lparam)
 
@@ -4122,6 +4172,14 @@ def main():
     if "--autostart-on" in sys.argv or "--autostart-off" in sys.argv:
         ok = autostart_set("--autostart-on" in sys.argv)
         return 0 if ok == ("--autostart-on" in sys.argv) else 1
+
+    if "--stay-off" in sys.argv:
+        # "Start the app" was unticked at the end of the installation. The
+        # task would do it within minutes, so this counts as a quit: the app
+        # comes at the next sign-in, as "start at logon" says. Asked of the
+        # app, like the task, because it knows where its data belongs.
+        quit_by_user("The installer was told not to start the app.")
+        return 0
 
     if PULSE_ONLY:
         # one pulse, no window, no tray - for a quick check that the sound

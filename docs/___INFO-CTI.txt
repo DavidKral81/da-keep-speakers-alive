@@ -387,8 +387,11 @@ v Plánovači úloh Windows s názvem "Da Keep Speakers Alive":
     potřebují právě teď)
   - každých 5 minut kontrola, že aplikace běží. Když spadla,
     úloha ji spustí znovu; když běží, kontrola hned a potichu
-    skončí. Aplikaci, kterou ukončíš sám, nechá vypnutou až do
-    dalšího přihlášení do Windows (nebo dokud ji nespustíš)
+    skončí. Ukázalo-li se při pádu okno s chybou, vrátí se
+    aplikace až po jeho zavření. Aplikaci, kterou ukončíš sám,
+    nechá vypnutou až do dalšího přihlášení do Windows (nebo dokud
+    ji nespustíš); stejně tak aplikaci, u které na konci instalace
+    odškrtneš "Spustit"
   - bez časového omezení běhu (jinak by ji Windows po 3 dnech
     ukončily)
   - běží i na baterii
@@ -623,6 +626,8 @@ PŘEPÍNAČE APLIKACE
   --scheduled                 spuštěno Plánovačem úloh: když aplikace
                               běží nebo ji uživatel ukončil, hned
                               a potichu skončí
+  --stay-off                  od instalátoru: nespouštět, Plánovač ji
+                              nechá být do dalšího přihlášení
   --crash main|tk|thread|native|none
                               úmyslný pád (tests\test_crash.py);
                               jen spolu s --no-dialog a

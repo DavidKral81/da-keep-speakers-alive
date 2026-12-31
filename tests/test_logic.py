@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from ctypes import wintypes
 from pathlib import Path
 
@@ -1951,13 +1952,15 @@ def test_the_end_of_the_session_is_logged():
     engine = K.ENGINE
     saved = (K.log, K.stop_crash_trace, K._ended)
     saved_playing = engine.playing_from, engine.playing_span
-    lines, disarmed = [], []
+    saved_arming, saved_cfg = K.start_crash_trace, dict(K.CFG)
+    lines, disarmed, armed = [], [], []
     thread = threading.Thread(target=K.watch_session_end, daemon=True)
     try:
         K.log, K._ended = lines.append, False
         engine.playing_from = 0.0
         engine.stop.clear()
         K.stop_crash_trace = lambda: disarmed.append(1)
+        K.start_crash_trace = lambda: armed.append(1)
         thread.start()
         until = time.monotonic() + 5
         while not our_window() and time.monotonic() < until:
@@ -1988,7 +1991,6 @@ def test_the_end_of_the_session_is_logged():
         K.say_ended()
         check("and the usual ending does not add a second one",
               len(lines) == 1, lines)
-        check("no other pulse is started after it", engine.stop.is_set())
         engine.note("Pulse that ended too late")
         engine.trouble(OSError("the sound system is gone already"))
         check("and nothing of the engine's follows the end",
@@ -2003,8 +2005,54 @@ def test_the_end_of_the_session_is_logged():
         check("a pulse cut short by the shutdown is part of the last line",
               lines == [K.session_end_line(0) + " A pulse was going out."],
               lines)
+
+        # From here on the loop of an engine that is not the app's, with the
+        # clock of the wait turned to where it is needed.
+        def turns(other, seconds):
+            loop = threading.Thread(target=other.run, daemon=True)
+            loop.start()
+            time.sleep(seconds)
+            other.stop.set()
+            other.wake.set()
+            loop.join(5)
+            return not loop.is_alive()
+
+        def another():
+            other = K.Engine()
+
+            def send(reason=""):
+                sent.append(reason)
+                other.last_at = time.monotonic()
+            other.send = send
+            other.scanned_at = time.monotonic()     # no scan in between
+            return other
+
+        check("the engine is told to hold still",
+              getattr(engine, "held_until", 0.0) > time.monotonic() + 60)
+        sent = []
+        K.CFG["active"], K.CFG["interval_s"] = True, 180
+        held = another()
+        held.held_until = time.monotonic() + 60
+        check("no pulse is started while Windows is ending", turns(held, 1.5)
+              and sent == [], sent)
+
+        # Windows lets the app live after all. It must not sit in the tray,
+        # green and silent, until somebody happens to restart it.
+        lines.clear()
+        freed = another()
+        freed.held_until = time.monotonic() - 1
+        check("the session goes on: so do the pulses", turns(freed, 1.0)
+              and sent == [""], sent)
+        check("the log says why it does not end after its last line",
+              len(lines) == 1 and "carrying on" in lines[0], lines)
+        check("and the crash trace is armed again", armed == [1], armed)
+        freed.note("Pulse of the run that goes on")
+        check("which is written to again", len(lines) == 2, lines)
     finally:
         K.log, K.stop_crash_trace, K._ended = saved
+        K.start_crash_trace = saved_arming
+        K.CFG.update(saved_cfg)
+        engine.held_until = 0.0
         engine.playing_from, engine.playing_span = saved_playing
         engine.error_items, engine.retries, engine.partly = [], 0, False
         engine.stop.clear()
@@ -2029,7 +2077,7 @@ def test_the_audio_library_can_come_back():
     saved = {name: getattr(engine, name) for name in names}
     saved_k = (sd._initialize, K.log, K.audio_layout, K.targets,
                K.endpoint_state)
-    lines, real_start = [], sd._initialize
+    lines, real_start, real_stop = [], sd._initialize, sd._terminate
 
     def refuses():
         raise sd.PortAudioError("pretended: not now")
@@ -2074,9 +2122,46 @@ def test_the_audio_library_can_come_back():
         check("the log says that it runs again",
               any("running again" in line for line in lines), lines)
         check("and the outputs can be read", len(K.outputs()) >= 0)
+
+        # "Reload the list" in the window restarts the library as well. When
+        # that goes wrong Windows reports no change, and the engine used to
+        # find out at the next pulse only - a whole interval later.
+        def scan():
+            engine.scanned_at = 0.0
+            try:
+                return engine.a_device_needs_a_pulse()
+            except sd.PortAudioError:
+                return "library down"
+        real_settled = engine.settled
+        engine.settled = lambda layout, listed: True
+        got = [scan(), scan()]
+        check("all is quiet again", got == [None, None], got)
+        sd._initialize = refuses
+        K.refresh_devices()
+        got = scan()
+        check("the library brought down from the window: the scan notices",
+              got == "library down", got)
+        sd._initialize = real_start
+        got = scan()
+        check("and pulses, cold, once it is back",
+              isinstance(got, tuple) and got[1] is True, got)
+        got = [scan(), scan()]
+        check("once", got == [None, None], got)
+
+        # It runs and will not be stopped: nobody has been unplugged, so
+        # there is nothing to greet - every ten seconds, for good.
+        check("the library runs", K.refresh_devices() is True)
+        sd._terminate = refuses
+        engine.layout = None
+        got = [scan() for _ in range(3)]
+        check("a library that will not stop is no reason for a pulse",
+              got == [None] * 3 and sd._initialized == 1,
+              (got, sd._initialized))
     finally:
         (sd._initialize, K.log, K.audio_layout, K.targets,
          K.endpoint_state) = saved_k
+        sd._terminate = real_stop
+        engine.__dict__.pop("settled", None)
         if not sd._initialized:
             sd._initialize()
         for name, value in saved.items():
@@ -2214,9 +2299,13 @@ def test_quitting_by_hand_is_told_from_a_crash():
         signed_in[0] = None
         check("nor is it left down when Windows will not tell the time",
               startup.nothing_to_do(K.DATA) is False)
+        lines.clear()
         K.quit_by_user("Quit by the user.")
         check("not even when it would not at the time of quitting",
               startup.nothing_to_do(K.DATA) is False)
+        check("which the log announces, or it would look like a fault",
+              len(lines) == 2 and "may start the app again" in lines[1],
+              lines)
         marker.write_text("nonsense", encoding="utf-8")
         check("a damaged note counts as none",
               startup.nothing_to_do(K.DATA) is False)
@@ -2281,12 +2370,28 @@ def test_the_task_brings_a_dead_app_back():
     """
     print("the scheduled task looks after the app")
     saved = K._quiet
-    tasks = []
+    tasks, verdicts = [], []
+
+    def windows_reads(path):
+        """Task Scheduler's own verdict on the file. A definition is only
+        filled in from it, in memory - nothing is registered."""
+        run = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "$ErrorActionPreference='Stop'; "
+             "$s = New-Object -ComObject Schedule.Service; $s.Connect(); "
+             "$t = $s.NewTask(0); "
+             "$t.XmlText = [IO.File]::ReadAllText($env:DKSA_TASK_XML); "
+             "$t.Triggers | ForEach-Object { "
+             "\"$($_.Type) $($_.Enabled) $($_.Repetition.Interval)\" }"],
+            capture_output=True, text=True, timeout=60,
+            env=dict(os.environ, DKSA_TASK_XML=path))
+        return run.stdout.split("\n"), run.stderr[-300:]
 
     def scheduler(command):
+        path = command.split('/XML "')[1].rstrip('"')
         tasks.append(K.ET.fromstring(
-            Path(command.split('/XML "')[1].rstrip('"'))
-            .read_text(encoding="utf-16").split("?>", 1)[1]))
+            Path(path).read_text(encoding="utf-16").split("?>", 1)[1]))
+        verdicts.append(windows_reads(path))
         return True
     try:
         K._quiet = scheduler
@@ -2301,6 +2406,10 @@ def test_the_task_brings_a_dead_app_back():
         found = task.find("/".join(ns + part for part in path.split("/")))
         return None if found is None else found.text
     check("the task was handed over", created is True)
+    # 9 = at logon, 1 = at a time
+    check("Windows can read it, with both triggers on",
+          [line.strip() for line in verdicts[0][0] if line.strip()]
+          == ["9 True", f"1 True PT{K.RESTART_CHECK_MIN}M"], verdicts[0])
     check("it repeats every few minutes, on a trigger of its own",
           text("Triggers/TimeTrigger/Repetition/Interval")
           == f"PT{K.RESTART_CHECK_MIN}M"
@@ -2354,6 +2463,70 @@ def test_a_superfluous_start_costs_nothing():
               and "startup" in run.stderr, f"{took:.1f} s")
         check("and leaves nothing behind", list(data.iterdir()) == [],
               list(data.iterdir()))
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_an_app_the_installer_was_not_to_start():
+    """"Start the app" unticked at the end of the installation, with "start at
+    logon" on: the five-minute check would start it all the same."""
+    print("an app the installer was told not to start stays off")
+    sys.path.insert(0, str(ROOT / "installer"))
+    import installer as I
+
+    class Value:
+        def __init__(self, value):
+            self.get = lambda: value
+
+    saved = I.subprocess, I.other_instance_running, I.TARGET_DIR
+    folder = Path(tempfile.mkdtemp(prefix="dksa-stay-off-"))
+    (folder / I.EXE_NAME).write_bytes(b"")
+    started, running = [], [False]
+
+    def finish(launch):
+        started.clear()
+        window = types.SimpleNamespace(
+            uninstalling=False, manual=Value(False), launch=Value(launch),
+            r=types.SimpleNamespace(destroy=lambda: None))
+        I.ResultWindow.finish(window)
+        return [command[1:] for command in started]
+    try:
+        I.subprocess = types.SimpleNamespace(Popen=started.append)
+        I.other_instance_running = lambda: running[0]
+        I.TARGET_DIR = folder
+        got = finish(True)
+        check("ticked: it is started", got == [[]], got)
+        got = finish(False)
+        check("unticked: it is told to stay off", got == [["--stay-off"]], got)
+        running[0] = True
+        got = finish(False)
+        check("unless it runs already", got == [], got)
+        running[0] = False
+        (folder / I.EXE_NAME).unlink()
+        got = finish(False)
+        check("or is not there at all", got == [], got)
+    finally:
+        I.subprocess, I.other_instance_running, I.TARGET_DIR = saved
+
+    # And what the app does when told. Guarded by the time limit: the same
+    # command without the switch would stay in the tray.
+    data = folder / "data"
+    data.mkdir()
+    # Should it start after all, then without a sound.
+    (data / "config.json").write_text('{"active": false}', encoding="utf-8")
+    try:
+        run = subprocess.run(
+            [sys.executable, str(Path(K.__file__).resolve()), "--stay-off",
+             "--no-dialog", "--quit-after", "5"],
+            capture_output=True, text=True, timeout=60,
+            env=dict(os.environ, DKSA_DATA_DIR=str(data)))
+        written = (data / "keep_alive.log").read_text(encoding="utf-8") \
+            if (data / "keep_alive.log").exists() else ""
+        check("it ends without starting", run.returncode == 0
+              and "Start." not in written, (run.returncode, written[-300:]))
+        check("says so in the log", "not to start" in written, written[-300:])
+        check("and the scheduled starts leave it alone",
+              startup.quit_in_this_session(data) is True)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -3602,6 +3775,7 @@ def main():
                  test_quitting_by_hand_is_told_from_a_crash,
                  test_the_task_brings_a_dead_app_back,
                  test_a_superfluous_start_costs_nothing,
+                 test_an_app_the_installer_was_not_to_start,
                  test_tests_have_a_data_folder_of_their_own,
                  test_the_volume_correction,
                  test_one_endpoint_that_will_not_answer,

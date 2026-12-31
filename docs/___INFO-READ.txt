@@ -400,8 +400,11 @@ a task in Windows Task Scheduler named "Da Keep Speakers Alive":
     exactly when they need the pulse)
   - every 5 minutes, a check that the app is running. If it has
     crashed, the task starts it again; if it is running, the check
-    ends at once and without a word. An app you quit yourself is
-    left alone until you next sign in to Windows (or start it)
+    ends at once and without a word. If the crash showed a message
+    box, the app comes back once that is closed. An app you quit
+    yourself is left alone until you next sign in to Windows (or
+    start it), and so is one for which you untick "Start" at the
+    end of the installation
   - no execution time limit (otherwise Windows would kill it after
     3 days)
   - runs on battery too
@@ -640,6 +643,9 @@ COMMAND LINE SWITCHES
   --scheduled                 started by Task Scheduler: ends at once
                               and without a word when the app is
                               running or the user has quit it
+  --stay-off                  from the installer: do not start, and
+                              Task Scheduler leaves the app alone
+                              until the next sign-in
   --crash main|tk|thread|native|none
                               crash on purpose (tests\test_crash.py);
                               only together with --no-dialog and

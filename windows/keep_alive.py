@@ -265,7 +265,8 @@ LOG_MAX = 2_000_000      # 2 MB, then a new file is started
 _LOG_LOCK = threading.RLock()
 
 
-_SID_TEXT = re.compile(r"S-1-5-21(?:-\d+)+")
+# 5-21: a local or domain account, 12-1: a work or school one.
+_SID_TEXT = re.compile(r"(S-1-(?:5-21|12-1))(?:-\d+)+")
 
 
 def _private(text):
@@ -283,9 +284,9 @@ def _private(text):
     home = os.path.expanduser("~")
     if len(home) > 3:                  # never mask a bare "C:\"
         parts = [re.escape(part) for part in re.split(r"[\\/]+", home) if part]
-        text = re.sub(r"[\\/]+".join(parts), "%USERPROFILE%", text,
-                      flags=re.IGNORECASE)
-    return _SID_TEXT.sub("S-1-5-21-...", text)
+        text = re.sub(r"[\\/]+".join(parts) + r"(?!\w)", "%USERPROFILE%",
+                      text, flags=re.IGNORECASE)
+    return _SID_TEXT.sub(r"\1-...", text)
 
 
 def log(msg):

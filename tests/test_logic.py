@@ -2516,6 +2516,15 @@ def test_unhandled_errors_reach_the_log():
         check("and in every other line of the log",
               "Could not open %USERPROFILE%\\three.txt: S-1-5-21-..."
               in written() and "1001" not in written(), written())
+        # Work and school accounts have a different kind of id.
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        K.log("asked for S-1-12-1-11-22-33-44, got S-1-5-18")
+        check("a work account's id is masked, a system one is left alone",
+              "asked for S-1-12-1-..., got S-1-5-18" in written(), written())
+        K.LOG_PATH.write_text("", encoding="utf-8")
+        K.log(f"Could not open {home}a\\four.txt")
+        check("a folder that only begins like the profile is left alone",
+              f"Could not open {home}a\\four.txt" in written(), written())
 
         root = FakeRoot()
         K.install_crash_hooks(root)
